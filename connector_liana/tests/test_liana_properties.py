@@ -12,10 +12,10 @@ class TestLianaPropertySync(TransactionCase):
         cls.backend = cls.env["liana.backend"].create({
             "name": "Mailer backend",
             "integration_type": "mailer",
-            "liana_mailer_address": "https://rest.example.test",
-            "liana_mailer_secret": "mailer-secret",
-            "liana_mailer_user": "mailer-user",
-            "liana_mailer_realm": "MailerRealm",
+            "liana_address": "https://rest.example.test",
+            "liana_secret": "mailer-secret",
+            "liana_user": "mailer-user",
+            "liana_realm": "MailerRealm",
         })
         cls.properties = cls.env["liana.property"]
 

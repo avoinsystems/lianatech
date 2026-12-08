@@ -17,10 +17,10 @@ class TestLianaDefaultAutomations(TransactionCase):
         super().setUpClass()
         cls.backend = cls.env["liana.backend"].create({
             "name": "Default-automations backend",
-            "liana_automation_address": "https://automation.example.test",
-            "liana_automation_secret": "secret",
-            "liana_automation_user": "api-user",
-            "liana_automation_realm": "TestRealm",
+            "liana_address": "https://automation.example.test",
+            "liana_secret": "secret",
+            "liana_user": "api-user",
+            "liana_realm": "TestRealm",
         })
         cls.channel = cls.env["liana.channel"].create({
             "name": "Default channel",

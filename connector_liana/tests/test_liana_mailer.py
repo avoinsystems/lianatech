@@ -21,10 +21,10 @@ class LianaMailerCommon(TransactionCase):
         cls.backend = cls.env["liana.backend"].create({
             "name": "Mailer backend",
             "integration_type": "mailer",
-            "liana_mailer_address": "https://rest.example.test",
-            "liana_mailer_secret": "mailer-secret",
-            "liana_mailer_user": "mailer-user",
-            "liana_mailer_realm": "MailerRealm",
+            "liana_address": "https://rest.example.test",
+            "liana_secret": "mailer-secret",
+            "liana_user": "mailer-user",
+            "liana_realm": "MailerRealm",
         })
         cls.partners = cls.env["res.partner"].create([
             {
@@ -194,7 +194,7 @@ class TestLianaMailerExport(LianaMailerCommon):
         self.mailing_list.liana_backend_id = self.env["liana.backend"].create({
             "name": "Incomplete",
             "integration_type": "mailer",
-            "liana_mailer_address": "https://rest.example.test",
+            "liana_address": "https://rest.example.test",
         })
         with self._patch_mailer() as mock_req:
             with self.assertRaises(UserError) as cm:

@@ -15,10 +15,10 @@ class TestLianaServerAction(TransactionCase):
         super().setUpClass()
         cls.backend = cls.env["liana.backend"].create({
             "name": "Test backend",
-            "liana_automation_address": "https://automation.example.test",
-            "liana_automation_secret": "test-secret-key",
-            "liana_automation_user": "api-user",
-            "liana_automation_realm": "TestRealm",
+            "liana_address": "https://automation.example.test",
+            "liana_secret": "test-secret-key",
+            "liana_user": "api-user",
+            "liana_realm": "TestRealm",
         })
         channels = cls.env["liana.channel"].create([
             {
@@ -472,10 +472,10 @@ class TestLianaServerAction(TransactionCase):
 
         other_backend = self.env["liana.backend"].create({
             "name": "Other backend",
-            "liana_automation_address": "https://other.example.test",
-            "liana_automation_secret": "other-secret",
-            "liana_automation_user": "other-user",
-            "liana_automation_realm": "OtherRealm",
+            "liana_address": "https://other.example.test",
+            "liana_secret": "other-secret",
+            "liana_user": "other-user",
+            "liana_realm": "OtherRealm",
         })
         other_channel = self.env["liana.channel"].create({
             "name": "Other channel",
@@ -494,7 +494,7 @@ class TestLianaServerAction(TransactionCase):
         self.assertEqual(event.backend_id, other_backend)
 
         called_url = mock_post.call_args.args[0]
-        self.assertTrue(called_url.startswith(other_backend.liana_automation_address))
+        self.assertTrue(called_url.startswith(other_backend.liana_address))
 
     @patch.object(liana_backend_module.requests, "post")
     def test_run_action_falls_back_to_single_backend(self, mock_post):
@@ -512,10 +512,10 @@ class TestLianaServerAction(TransactionCase):
         """Multiple backends + no explicit pin -> UserError, no API call."""
         self.env["liana.backend"].create({
             "name": "Second backend",
-            "liana_automation_address": "https://second.example.test",
-            "liana_automation_secret": "second-secret",
-            "liana_automation_user": "second-user",
-            "liana_automation_realm": "SecondRealm",
+            "liana_address": "https://second.example.test",
+            "liana_secret": "second-secret",
+            "liana_user": "second-user",
+            "liana_realm": "SecondRealm",
         })
         self._create_automation()
 
@@ -533,15 +533,15 @@ class TestLianaServerAction(TransactionCase):
         partner = self.env["res.partner"].create({"name": "Resend partner"})
         event = self.env["liana.event"].search([("res_id", "=", partner.id)])
         self.assertEqual(event.backend_id, self.backend)
-        original_address = self.backend.liana_automation_address
+        original_address = self.backend.liana_address
         mock_post.reset_mock()
 
         new_backend = self.env["liana.backend"].create({
             "name": "New backend",
-            "liana_automation_address": "https://new.example.test",
-            "liana_automation_secret": "new-secret",
-            "liana_automation_user": "new-user",
-            "liana_automation_realm": "NewRealm",
+            "liana_address": "https://new.example.test",
+            "liana_secret": "new-secret",
+            "liana_user": "new-user",
+            "liana_realm": "NewRealm",
         })
         event.action_id.write({
             "liana_channel_id": False,
@@ -600,10 +600,10 @@ class TestLianaServerAction(TransactionCase):
         """Picking a channel that belongs to another backend is rejected."""
         other_backend = self.env["liana.backend"].create({
             "name": "Other backend",
-            "liana_automation_address": "https://other.example.test",
-            "liana_automation_secret": "other-secret",
-            "liana_automation_user": "other-user",
-            "liana_automation_realm": "OtherRealm",
+            "liana_address": "https://other.example.test",
+            "liana_secret": "other-secret",
+            "liana_user": "other-user",
+            "liana_realm": "OtherRealm",
         })
         other_channel = self.env["liana.channel"].create({
             "name": "Other channel",

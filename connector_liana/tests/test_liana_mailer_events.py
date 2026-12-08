@@ -32,10 +32,10 @@ class LianaMailerEventCommon(TransactionCase):
         cls.backend = cls.env["liana.backend"].create({
             "name": "Mailer backend",
             "integration_type": "mailer",
-            "liana_mailer_address": "https://rest.example.test",
-            "liana_mailer_secret": "mailer-secret",
-            "liana_mailer_user": "mailer-user",
-            "liana_mailer_realm": "MailerRealm",
+            "liana_address": "https://rest.example.test",
+            "liana_secret": "mailer-secret",
+            "liana_user": "mailer-user",
+            "liana_realm": "MailerRealm",
         })
         cls.partner = cls.env["res.partner"].create({
             "name": "Alice",
@@ -426,10 +426,10 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         broken = self.env["liana.backend"].create({
             "name": "Broken backend",
             "integration_type": "mailer",
-            "liana_mailer_address": "https://rest.example.test",
-            "liana_mailer_secret": "secret",
-            "liana_mailer_user": "user",
-            "liana_mailer_realm": "Realm",
+            "liana_address": "https://rest.example.test",
+            "liana_secret": "secret",
+            "liana_user": "user",
+            "liana_realm": "Realm",
         })
 
         with patch.object(

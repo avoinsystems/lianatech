@@ -17,21 +17,42 @@
                                widget="radio"
                                options="{'horizontal': true}"/>
                     </group>
-                    <group string="Liana Automation Configuration"
-                           invisible="integration_type != 'automation'">
-                        <group >
-                            <field name="liana_automation_address"/>
-                            <field name="liana_automation_realm"/>
-                            <field name="liana_automation_user"/>
-                            <field name="liana_automation_secret" password="True"/>
+                    <group string="Liana API Configuration">
+                        <group>
+                            <field name="liana_address"/>
+                            <field name="liana_auth_method"/>
+                            <field name="liana_realm"
+                                   invisible="liana_auth_method != 'hmac'"/>
+                            <field name="liana_user"
+                                   invisible="liana_auth_method != 'hmac'"/>
+                            <field name="liana_secret" password="True"
+                                   invisible="liana_auth_method != 'hmac'"/>
+                            <field name="liana_client_id"
+                                   invisible="liana_auth_method != 'oauth'"/>
+                            <field name="liana_client_secret" password="True"
+                                   invisible="liana_auth_method != 'oauth'"/>
+                            <field name="liana_token_url"
+                                   invisible="liana_auth_method != 'oauth'"/>
+                            <field name="liana_oauth_scope"
+                                   invisible="liana_auth_method != 'oauth'"/>
+                            <field name="liana_token_expiry"
+                                   invisible="liana_auth_method != 'oauth'"/>
                             <button
                                     name="test_automation_connection"
                                     type="object"
                                     string="Test Automation Connection"
                                     class="oe_highlight"
+                                    invisible="integration_type != 'automation'"
+                            />
+                            <button
+                                    name="test_mailer_connection"
+                                    type="object"
+                                    string="Test Mailer Connection"
+                                    class="oe_highlight"
+                                    invisible="integration_type != 'mailer'"
                             />
                         </group>
-                        <group>
+                        <group invisible="integration_type != 'automation'">
                             <label for="liana_channel_id"/>
                             <div class="o_row">
                                 <field name="liana_channel_id"
@@ -60,31 +81,21 @@
                     </group>
                     <group string="Liana Mailer Configuration"
                            invisible="integration_type != 'mailer'">
-                        <field name="liana_mailer_address"/>
-                            <field name="liana_mailer_realm"/>
-                            <field name="liana_mailer_user"/>
-                            <field name="liana_mailer_secret" password="True"/>
-                            <field name="mailing_list_folder"
-                                   placeholder="e.g. Odoo/Newsletters"/>
-                            <field name="mailer_extra1_property_id"/>
-                            <field name="mailer_event_fetch_date"/>
-                            <field name="mailer_log_chatter"/>
-                            <field name="mailer_log_open" invisible="not mailer_log_chatter"/>
-                            <field name="mailer_log_click" invisible="not mailer_log_chatter"/>
-                            <field name="mailer_log_subscribe" invisible="not mailer_log_chatter"/>
-                            <button
-                                    name="test_mailer_connection"
-                                    type="object"
-                                    string="Test Mailer Connection"
-                                    class="oe_highlight"
-                            />
-                            <button
-                                    name="action_fetch_mailer_events"
-                                    type="object"
-                                    string="Fetch Mailer Events"
-                                    icon="fa-download"
-                                    class="btn-link"
-                            />
+                        <field name="mailing_list_folder"
+                               placeholder="e.g. Odoo/Newsletters"/>
+                        <field name="mailer_extra1_property_id"/>
+                        <field name="mailer_event_fetch_date"/>
+                        <field name="mailer_log_chatter"/>
+                        <field name="mailer_log_open" invisible="not mailer_log_chatter"/>
+                        <field name="mailer_log_click" invisible="not mailer_log_chatter"/>
+                        <field name="mailer_log_subscribe" invisible="not mailer_log_chatter"/>
+                        <button
+                                name="action_fetch_mailer_events"
+                                type="object"
+                                string="Fetch Mailer Events"
+                                icon="fa-download"
+                                class="btn-link"
+                        />
                         <notebook colspan="2">
                             <page string="Field Mappings" name="field_mappings">
                                 <div class="oe_button_box" name="mapping_buttons">
@@ -126,8 +137,7 @@
             <list>
                 <field name="name"/>
                 <field name="integration_type"/>
-                <field name="liana_automation_address" optional="hide"/>
-                <field name="liana_mailer_address" optional="hide"/>
+                <field name="liana_address" optional="hide"/>
             </list>
         </field>
     </record>
