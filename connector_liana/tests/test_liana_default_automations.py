@@ -42,6 +42,7 @@ class TestLianaDefaultAutomations(TransactionCase):
         )
 
     def test_default_templates_exist_inactive_and_unconfigured(self):
+        """The shipped CRM and sales rules arrive complete, inactive and unpinned."""
         crm_rule, crm_action = self._crm_pair()
         sale_rule, sale_action = self._sale_pair()
 
@@ -81,12 +82,14 @@ class TestLianaDefaultAutomations(TransactionCase):
         )
 
     def test_install_requires_default_channel(self):
+        """Installing the templates needs a default channel on the backend."""
         self.backend.liana_channel_id = False
         with self.assertRaises(UserError) as cm:
             self.backend.action_install_default_automations()
         self.assertIn("default Liana channel", str(cm.exception))
 
     def test_install_stamps_backend_and_channel_and_activates(self):
+        """Installing pins the backend and channel on both actions, then activates."""
         self.backend.liana_channel_id = self.channel
         result = self.backend.action_install_default_automations()
 
@@ -103,6 +106,7 @@ class TestLianaDefaultAutomations(TransactionCase):
         self.assertEqual(result["params"]["type"], "success")
 
     def test_install_is_idempotent(self):
+        """A second install updates the same records instead of duplicating them."""
         self.backend.liana_channel_id = self.channel
         self.backend.action_install_default_automations()
         crm_rule_first = self.env.ref(CRM_RULE_XMLID)

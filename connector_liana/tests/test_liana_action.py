@@ -67,6 +67,7 @@ class TestLianaServerAction(TransactionCase):
 
     @patch.object(liana_backend_module.requests, "post")
     def test_run_action_creates_event_and_calls_api(self, mock_post):
+        """A triggered Liana action logs one exported event and posts its payload."""
         mock_post.return_value.json.return_value = {"ok": True}
         mock_post.return_value.raise_for_status.return_value = None
         self._create_automation()
@@ -82,6 +83,8 @@ class TestLianaServerAction(TransactionCase):
         self.assertEqual(len(events), 1, "Exactly one liana.event should be logged")
         event = events
         self.assertEqual(event.state, "exported")
+        # No backend pinned on the action, so the only backend is picked up.
+        self.assertEqual(event.backend_id, self.backend)
         self.assertEqual(event.res_model, "res.partner")
         self.assertEqual(event.partner_id, partner)
         self.assertFalse(event.lead_id)
@@ -98,6 +101,7 @@ class TestLianaServerAction(TransactionCase):
 
     @patch.object(liana_backend_module.requests, "post")
     def test_run_action_missing_backend(self, mock_post):
+        """With no backend at all, the action refuses to run and posts nothing."""
         self.backend.unlink()
         self._create_automation(liana_channel_id=False)
 
@@ -107,6 +111,7 @@ class TestLianaServerAction(TransactionCase):
 
     @patch.object(liana_backend_module.requests, "post")
     def test_run_action_api_failure_logs_failed_event(self, mock_post):
+        """An API error still leaves a failed event carrying the error response."""
         mock_post.return_value.raise_for_status.side_effect = (
             liana_backend_module.requests.exceptions.HTTPError("boom")
         )
@@ -121,6 +126,7 @@ class TestLianaServerAction(TransactionCase):
 
     @patch.object(liana_backend_module.requests, "post")
     def test_identity_via_field_on_lead(self, mock_post):
+        """The identity field points the event at the lead's contact, not the lead."""
         mock_post.return_value.json.return_value = {"ok": True}
         mock_post.return_value.raise_for_status.return_value = None
 
@@ -209,6 +215,7 @@ class TestLianaServerAction(TransactionCase):
         self.assertFalse(event.partner_id)
 
     def test_liana_event_verb_constraint_rejects_invalid_chars(self):
+        """Verbs are limited to lowercase ASCII letters, digits and underscores."""
         for bad_verb in ("Subscribe", "tilaa-uutiskirje", "tilauspäivitys",
                          "order!", "sub scribe", "résumé"):
             with self.assertRaises(ValidationError, msg=bad_verb):
@@ -221,6 +228,7 @@ class TestLianaServerAction(TransactionCase):
                 })
 
     def test_liana_event_verb_constraint_accepts_valid_chars(self):
+        """A lowercase verb with digits and an underscore passes the constraint."""
         action = self.env["ir.actions.server"].create({
             "name": "Send to Liana",
             "model_id": self.partner_model.id,
@@ -232,12 +240,13 @@ class TestLianaServerAction(TransactionCase):
 
     @patch.object(liana_backend_module.requests, "post")
     def test_event_items_many2one_subfield(self, mock_post):
-        """Many2one source field exports the chosen sub-field of the target."""
+        """Many2one source field exports the sub-field of the target, or False."""
         mock_post.return_value.json.return_value = {"ok": True}
         mock_post.return_value.raise_for_status.return_value = None
 
         parent_field = self.env["ir.model.fields"]._get("res.partner", "parent_id")
         partner_name_field = self.name_field
+        key = f"{parent_field.name}_{partner_name_field.name}"
 
         parent = self.env["res.partner"].create({
             "name": "Parent Co",
@@ -271,49 +280,17 @@ class TestLianaServerAction(TransactionCase):
             "email": "child@example.test",
             "parent_id": parent.id,
         })
-
-        event = self.env["liana.event"].search([("res_id", "=", child.id)])
-        self.assertEqual(len(event), 1)
-        items = event.payload["data"][0]["events"][0]["items"]
-        self.assertEqual(items[f"{parent_field.name}_{partner_name_field.name}"], "Parent Co")
-
-    @patch.object(liana_backend_module.requests, "post")
-    def test_event_items_many2one_empty(self, mock_post):
-        """Empty Many2one source field exports False under the configured key."""
-        mock_post.return_value.json.return_value = {"ok": True}
-        mock_post.return_value.raise_for_status.return_value = None
-
-        parent_field = self.env["ir.model.fields"]._get("res.partner", "parent_id")
-        partner_name_field = self.name_field
-
-        automation = self.env["base.automation"].create({
-            "name": "Liana export on partner create",
-            "model_id": self.partner_model.id,
-            "trigger": "on_create_or_write",
-            "trigger_field_ids": [(6, 0, [self.name_field.id])],
-        })
-        self.env["ir.actions.server"].create({
-            "name": "Send to Liana",
-            "model_id": self.partner_model.id,
-            "state": "liana",
-            "usage": "base_automation",
-            "base_automation_id": automation.id,
-            "liana_channel_id": self.test_channel.id,
-            "liana_event_verb": "subscribe",
-            "liana_event_item_ids": [
-                (0, 0, {
-                    "field_id": parent_field.id,
-                    "subfield_id": partner_name_field.id,
-                }),
-            ],
-        })
-
         orphan = self.env["res.partner"].create({"name": "Orphan"})
 
-        event = self.env["liana.event"].search([("res_id", "=", orphan.id)])
-        self.assertEqual(len(event), 1)
-        items = event.payload["data"][0]["events"][0]["items"]
-        self.assertFalse(items[f"{parent_field.name}_{partner_name_field.name}"])
+        child_event = self.env["liana.event"].search([("res_id", "=", child.id)])
+        self.assertEqual(len(child_event), 1)
+        self.assertEqual(
+            child_event.payload["data"][0]["events"][0]["items"][key], "Parent Co"
+        )
+
+        orphan_event = self.env["liana.event"].search([("res_id", "=", orphan.id)])
+        self.assertEqual(len(orphan_event), 1)
+        self.assertFalse(orphan_event.payload["data"][0]["events"][0]["items"][key])
 
     @patch.object(liana_backend_module.requests, "post")
     def test_event_items_one2many_expansion(self, mock_post):
@@ -366,6 +343,7 @@ class TestLianaServerAction(TransactionCase):
         self.assertNotIn(f"{key_base}_{len(children) + 1}", items)
 
     def test_event_item_key_is_computed_from_fields(self):
+        """The payload key of an item is derived from its field and sub-field."""
         parent_field = self.env["ir.model.fields"]._get("res.partner", "parent_id")
         action = self.env["ir.actions.server"].create({
             "name": "Send to Liana",
@@ -401,53 +379,36 @@ class TestLianaServerAction(TransactionCase):
         })
         self.assertEqual(action.liana_event_item_ids.key, "name")
 
-    def test_event_item_subfield_required_for_relational(self):
-        parent_field = self.env["ir.model.fields"]._get("res.partner", "parent_id")
-        with self.assertRaises(ValidationError):
-            self.env["ir.actions.server"].create({
-                "name": "Send to Liana",
-                "model_id": self.partner_model.id,
-                "state": "liana",
-                "liana_channel_id": self.test_channel.id,
-                "liana_event_verb": "subscribe",
-                "liana_event_item_ids": [
-                    (0, 0, {"field_id": parent_field.id}),
-                ],
-            })
-
-    def test_event_item_subfield_forbidden_for_scalar(self):
-        with self.assertRaises(ValidationError):
-            self.env["ir.actions.server"].create({
-                "name": "Send to Liana",
-                "model_id": self.partner_model.id,
-                "state": "liana",
-                "liana_channel_id": self.test_channel.id,
-                "liana_event_verb": "subscribe",
-                "liana_event_item_ids": [
-                    (0, 0, {
-                        "field_id": self.name_field.id,
-                        "subfield_id": self.email_field.id,
-                    }),
-                ],
-            })
-
-    def test_event_item_subfield_must_match_relation(self):
+    def test_event_item_subfield_validation(self):
+        """A sub-field is required on relational fields and refused on scalar ones."""
         parent_field = self.env["ir.model.fields"]._get("res.partner", "parent_id")
         lead_name_field = self.env["ir.model.fields"]._get("crm.lead", "name")
-        with self.assertRaises(ValidationError):
-            self.env["ir.actions.server"].create({
-                "name": "Send to Liana",
-                "model_id": self.partner_model.id,
-                "state": "liana",
-                "liana_channel_id": self.test_channel.id,
-                "liana_event_verb": "subscribe",
-                "liana_event_item_ids": [
-                    (0, 0, {
-                        "field_id": parent_field.id,
-                        "subfield_id": lead_name_field.id,
-                    }),
-                ],
-            })
+        bad_items = {
+            "relational field without a subfield": {
+                "field_id": parent_field.id,
+            },
+            "scalar field with a subfield": {
+                "field_id": self.name_field.id,
+                "subfield_id": self.email_field.id,
+            },
+            "subfield taken from another model": {
+                "field_id": parent_field.id,
+                "subfield_id": lead_name_field.id,
+            },
+        }
+        for case, item in bad_items.items():
+            with self.subTest(case), self.assertRaises(ValidationError):
+                # The savepoint drops the half-written action, so the next
+                # case starts from a clean transaction.
+                with self.env.cr.savepoint():
+                    self.env["ir.actions.server"].create({
+                        "name": "Send to Liana",
+                        "model_id": self.partner_model.id,
+                        "state": "liana",
+                        "liana_channel_id": self.test_channel.id,
+                        "liana_event_verb": "subscribe",
+                        "liana_event_item_ids": [(0, 0, item)],
+                    })
 
     def test_event_item_duplicate_keys_rejected(self):
         """Two items resolving to the same computed key on the same action fail."""
@@ -495,17 +456,6 @@ class TestLianaServerAction(TransactionCase):
 
         called_url = mock_post.call_args.args[0]
         self.assertTrue(called_url.startswith(other_backend.liana_address))
-
-    @patch.object(liana_backend_module.requests, "post")
-    def test_run_action_falls_back_to_single_backend(self, mock_post):
-        """Without backend_id on the action, the unique backend is picked up."""
-        mock_post.return_value.json.return_value = {"ok": True}
-        mock_post.return_value.raise_for_status.return_value = None
-        self._create_automation()
-
-        partner = self.env["res.partner"].create({"name": "Single backend partner"})
-        event = self.env["liana.event"].search([("res_id", "=", partner.id)])
-        self.assertEqual(event.backend_id, self.backend)
 
     @patch.object(liana_backend_module.requests, "post")
     def test_run_action_ambiguous_backend_raises(self, mock_post):

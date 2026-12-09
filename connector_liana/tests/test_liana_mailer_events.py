@@ -107,6 +107,7 @@ class LianaMailerEventCommon(TransactionCase):
 class TestLianaMailerEventRequest(LianaMailerEventCommon):
 
     def test_fetch_requests_one_loop_per_event_type(self):
+        """Opens, clicks and subscriptions are each fetched in their own loop."""
         with self._patch_events() as mock_get:
             self.backend.fetch_mailer_events()
 
@@ -120,6 +121,7 @@ class TestLianaMailerEventRequest(LianaMailerEventCommon):
         )
 
     def test_fetch_sends_period_in_helsinki_time(self):
+        """The period is sent in the timezone the API reads it in, not in UTC."""
         # Summer time, so Helsinki is UTC+3 on this date.
         self.backend.mailer_event_fetch_date = datetime(2026, 3, 30, 12, 0, 0)
         with self._patch_events() as mock_get:
@@ -131,7 +133,14 @@ class TestLianaMailerEventRequest(LianaMailerEventCommon):
         self.assertEqual(params["at_start"], "2026-03-30T15:00:00")
         self.assertEqual(params["at_end"], "2026-03-30T16:00:00")
 
-    def test_fetch_asks_for_extra1_property_when_mapped(self):
+    def test_fetch_asks_for_the_extra1_property_only_when_mapped(self):
+        """The recipient property is requested only once a field mapping needs it."""
+        with self._patch_events() as mock_get:
+            self.backend.fetch_mailer_events()
+
+        params = self._params_by_type(mock_get)[MAILER_EVENT_TYPE_OPEN]
+        self.assertNotIn("properties[0]", params)
+
         self._add_extra1_mapping()
         with self._patch_events() as mock_get:
             self.backend.fetch_mailer_events()
@@ -139,14 +148,8 @@ class TestLianaMailerEventRequest(LianaMailerEventCommon):
         params = self._params_by_type(mock_get)[MAILER_EVENT_TYPE_OPEN]
         self.assertEqual(params["properties[0]"], EXTRA1_PROPERTY_NAME)
 
-    def test_fetch_omits_properties_without_mapping(self):
-        with self._patch_events() as mock_get:
-            self.backend.fetch_mailer_events()
-
-        params = self._params_by_type(mock_get)[MAILER_EVENT_TYPE_OPEN]
-        self.assertNotIn("properties[0]", params)
-
     def test_fetch_pages_until_partial_page(self):
+        """Paging continues while pages come back full and stops on a short one."""
         first_page = [
             self._event(recipient_id=index) for index in range(MAILER_EVENT_PAGE_SIZE)
         ]
@@ -163,6 +166,7 @@ class TestLianaMailerEventRequest(LianaMailerEventCommon):
         self.assertEqual(len(events), MAILER_EVENT_PAGE_SIZE + 1)
 
     def test_fetch_rejects_unexpected_response(self):
+        """A response without an item list is an error, not an empty fetch."""
         with patch.object(
             liana_backend_module.LianaBackend,
             "mailer_get_api_request",
@@ -173,6 +177,7 @@ class TestLianaMailerEventRequest(LianaMailerEventCommon):
         self.assertIn(MAILER_API_EVENTS_PATH, str(cm.exception))
 
     def test_fetch_requires_mailer_settings(self):
+        """Fetching needs complete credentials on the backend."""
         backend = self.env["liana.backend"].create({
             "name": "Incomplete",
             "integration_type": "mailer",
@@ -183,6 +188,7 @@ class TestLianaMailerEventRequest(LianaMailerEventCommon):
 
     @patch.object(liana_backend_module.requests, "get")
     def test_get_request_signs_empty_body_and_query(self, mock_get):
+        """A GET is signed over an empty body and over the path with its query."""
         mock_get.return_value.json.return_value = {"items": []}
         mock_get.return_value.raise_for_status.return_value = None
 
@@ -230,6 +236,7 @@ class TestLianaMailerEventRequest(LianaMailerEventCommon):
 class TestLianaMailerEventImport(LianaMailerEventCommon):
 
     def test_import_stores_event_details(self):
+        """A click is stored with its recipient, delivery, link, list and payload."""
         event = self._event(
             event_type=MAILER_EVENT_TYPE_CLICK,
             data={"delivery-id": 77, "url": "https://example.test/offer"},
@@ -250,33 +257,26 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         self.assertEqual(stored.liana_list_name, "Newsletter")
         self.assertEqual(stored.payload["type"], MAILER_EVENT_TYPE_CLICK)
 
-    def test_import_converts_event_date_to_utc(self):
-        event = self._event(at="2026-03-02T14:30:00+02:00")
-        with self._patch_events(pages_by_type={MAILER_EVENT_TYPE_OPEN: [[event]]}):
-            self.backend.fetch_mailer_events()
-
-        stored = self.events.search([("event_type", "=", MAILER_EVENT_TYPE_OPEN)])
-        self.assertEqual(
-            stored.event_date, datetime(2026, 3, 2, 12, 30, 0),
+    def test_import_reads_event_dates_as_utc(self):
+        """Every date spelling the API uses is stored as the same UTC moment."""
+        dates = (
+            # An explicit offset, a naive date that is Helsinki time by
+            # convention, and a date the API does not write as ISO 8601.
+            "2026-03-02T14:30:00+02:00",
+            "2026-03-02T14:30:00",
+            "Mon, 02 Mar 2026 14:30:00 +0200",
         )
+        for at in dates:
+            with self.subTest(at=at):
+                pages = {MAILER_EVENT_TYPE_OPEN: [[self._event(at=at)]]}
+                with self._patch_events(pages_by_type=pages):
+                    events = self.backend.fetch_mailer_events()
 
-    def test_import_reads_date_without_offset_as_helsinki_time(self):
-        event = self._event(at="2026-03-02T14:30:00")
-        with self._patch_events(pages_by_type={MAILER_EVENT_TYPE_OPEN: [[event]]}):
-            self.backend.fetch_mailer_events()
-
-        stored = self.events.search([("event_type", "=", MAILER_EVENT_TYPE_OPEN)])
-        self.assertEqual(stored.event_date, datetime(2026, 3, 2, 12, 30, 0))
-
-    def test_import_reads_a_date_that_is_not_iso_8601(self):
-        event = self._event(at="Mon, 02 Mar 2026 14:30:00 +0200")
-        with self._patch_events(pages_by_type={MAILER_EVENT_TYPE_OPEN: [[event]]}):
-            events = self.backend.fetch_mailer_events()
-
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events.event_date, datetime(2026, 3, 2, 12, 30, 0))
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events.event_date, datetime(2026, 3, 2, 12, 30, 0))
 
     def test_import_links_mailing_list(self):
+        """An event carrying a list id is attached to the matching Odoo list."""
         mailing_list = self.env["liana.mailing.list"].create({
             "name": "Newsletter",
             "liana_backend_id": self.backend.id,
@@ -290,6 +290,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         self.assertEqual(stored.mailing_list_id, mailing_list)
 
     def test_refetching_the_same_period_creates_no_duplicates(self):
+        """An event already imported is skipped when its period is fetched again."""
         pages = {MAILER_EVENT_TYPE_OPEN: [[self._event()]]}
         with self._patch_events(pages_by_type=pages):
             self.backend.fetch_mailer_events()
@@ -302,6 +303,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         )
 
     def test_the_database_refuses_a_duplicated_event(self):
+        """A unique index backs the pre-check two concurrent fetches could pass."""
         # The import pre-checks the deduplication key, but two fetches running
         # at the same time would both pass that check.
         values = {
@@ -319,6 +321,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
                 self.env.flush_all()
 
     def test_duplicates_within_one_page_are_imported_once(self):
+        """Two identical events in one page produce a single record."""
         event = self._event()
         pages = {MAILER_EVENT_TYPE_OPEN: [[event, dict(event)]]}
         with self._patch_events(pages_by_type=pages):
@@ -327,6 +330,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         self.assertEqual(len(events), 1)
 
     def test_events_differing_by_url_are_kept_apart(self):
+        """Two clicks on different links are two events, not a duplicate."""
         first = self._event(
             event_type=MAILER_EVENT_TYPE_CLICK,
             data={"delivery-id": 77, "url": "https://example.test/a"},
@@ -342,6 +346,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         self.assertEqual(len(events), 2)
 
     def test_import_skips_events_without_type_or_date(self):
+        """An event missing its type or date is dropped instead of half-read."""
         broken = [{"at": "2026-03-02T14:30:00+02:00"}, self._event(at=None)]
         pages = {MAILER_EVENT_TYPE_OPEN: [broken]}
         with self._patch_events(pages_by_type=pages):
@@ -350,6 +355,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         self.assertFalse(events)
 
     def test_high_water_mark_moves_forward(self):
+        """A clean fetch records how far the backend has read."""
         before = fields.Datetime.now()
         with self._patch_events():
             self.backend.fetch_mailer_events()
@@ -361,6 +367,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         )
 
     def test_unreadable_event_keeps_high_water_mark(self):
+        """A dropped event leaves the mark alone so its period is fetched again."""
         page = [
             self._event(),
             self._event(email="bob@example.test", at="every other tuesday"),
@@ -374,6 +381,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         self.assertFalse(self.backend.mailer_event_fetch_date)
 
     def test_explicit_period_keeps_high_water_mark(self):
+        """A hand-picked period is a one-off and does not move the mark."""
         with self._patch_events():
             self.backend.fetch_mailer_events(
                 date_from=datetime(2026, 3, 1, 0, 0, 0),
@@ -383,6 +391,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         self.assertFalse(self.backend.mailer_event_fetch_date)
 
     def test_failed_fetch_keeps_high_water_mark(self):
+        """A failed fetch leaves the mark where it was."""
         with patch.object(
             liana_backend_module.LianaBackend,
             "mailer_get_api_request",
@@ -394,6 +403,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         self.assertFalse(self.backend.mailer_event_fetch_date)
 
     def test_action_fetch_reports_imported_events(self):
+        """The button reports how many events the fetch brought in."""
         pages = {MAILER_EVENT_TYPE_OPEN: [[self._event()]]}
         with self._patch_events(pages_by_type=pages):
             result = self.backend.action_fetch_mailer_events()
@@ -402,6 +412,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         self.assertIn("1 new event(s)", result["params"]["message"])
 
     def test_action_fetch_raises_user_error(self):
+        """The button turns a fetch error into a message the user can read."""
         with patch.object(
             liana_backend_module.LianaBackend,
             "mailer_get_api_request",
@@ -411,6 +422,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
                 self.backend.action_fetch_mailer_events()
 
     def test_cron_skips_backends_without_mailer_settings(self):
+        """The scheduled fetch passes over backends that are not configured yet."""
         incomplete = self.env["liana.backend"].create({
             "name": "No mailer creds",
             "integration_type": "mailer",
@@ -423,6 +435,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
         self.assertFalse(incomplete.mailer_event_fetch_date)
 
     def test_cron_continues_after_failing_backend(self):
+        """One failing backend does not stop the others from being fetched."""
         broken = self.env["liana.backend"].create({
             "name": "Broken backend",
             "integration_type": "mailer",
@@ -450,6 +463,7 @@ class TestLianaMailerEventImport(LianaMailerEventCommon):
 class TestLianaMailerEventPartnerMatching(LianaMailerEventCommon):
 
     def test_match_by_email_is_case_insensitive(self):
+        """An address differing only in case still finds its contact."""
         event = self._event(email="ALICE@example.test")
         with self._patch_events(pages_by_type={MAILER_EVENT_TYPE_OPEN: [[event]]}):
             events = self.backend.fetch_mailer_events()
@@ -458,6 +472,7 @@ class TestLianaMailerEventPartnerMatching(LianaMailerEventCommon):
         self.assertEqual(events.partner_match, "email")
 
     def test_match_by_extra1(self):
+        """The Liana id carried in the recipient properties finds the contact."""
         self._add_extra1_mapping()
         self.partner.liana_extra1 = "L00000001"
         event = self._event(email="unknown@example.test", extra1="L00000001")
@@ -469,6 +484,7 @@ class TestLianaMailerEventPartnerMatching(LianaMailerEventCommon):
         self.assertEqual(events.recipient_extra1, "L00000001")
 
     def test_extra1_wins_over_email(self):
+        """The Liana id beats an address that has since moved to another contact."""
         self._add_extra1_mapping()
         self.partner.liana_extra1 = "L00000001"
         other = self.env["res.partner"].create({
@@ -483,6 +499,7 @@ class TestLianaMailerEventPartnerMatching(LianaMailerEventCommon):
         self.assertEqual(events.partner_id, self.partner)
 
     def test_unknown_extra1_falls_back_to_email(self):
+        """An unknown Liana id leaves the address to do the matching."""
         self._add_extra1_mapping()
         event = self._event(extra1="L99999999")
         with self._patch_events(pages_by_type={MAILER_EVENT_TYPE_OPEN: [[event]]}):
@@ -492,6 +509,7 @@ class TestLianaMailerEventPartnerMatching(LianaMailerEventCommon):
         self.assertEqual(events.partner_match, "email")
 
     def test_unknown_recipient_is_stored_without_contact(self):
+        """An event nobody matches is still kept, flagged as unmatched."""
         event = self._event(email="nobody@example.test")
         with self._patch_events(pages_by_type={MAILER_EVENT_TYPE_OPEN: [[event]]}):
             events = self.backend.fetch_mailer_events()
@@ -501,6 +519,7 @@ class TestLianaMailerEventPartnerMatching(LianaMailerEventCommon):
         self.assertEqual(events.recipient_email, "nobody@example.test")
 
     def test_unmatched_event_is_linked_on_a_later_fetch(self):
+        """A contact created afterwards picks up the events waiting for it."""
         event = self._event(email="carol@example.test")
         pages = {MAILER_EVENT_TYPE_OPEN: [[event]]}
         with self._patch_events(pages_by_type=pages):
@@ -518,6 +537,7 @@ class TestLianaMailerEventPartnerMatching(LianaMailerEventCommon):
         self.assertEqual(stored.partner_match, "email")
 
     def test_action_relink_partners_reports_linked_events(self):
+        """The relink button reports how many events it attached."""
         event = self._event(email="dave@example.test")
         with self._patch_events(pages_by_type={MAILER_EVENT_TYPE_OPEN: [[event]]}):
             stored = self.backend.fetch_mailer_events()
@@ -536,6 +556,9 @@ class TestLianaMailerEventPartnerMatching(LianaMailerEventCommon):
 class TestLianaMailerEventPartnerSmartButton(LianaMailerEventCommon):
 
     def test_event_count_and_action(self):
+        """The contact counts its events and its button opens exactly those."""
+        self.assertEqual(self.partner.liana_mailer_event_count, 0)
+
         pages = {
             MAILER_EVENT_TYPE_OPEN: [[self._event()]],
             MAILER_EVENT_TYPE_CLICK: [[
@@ -558,9 +581,6 @@ class TestLianaMailerEventPartnerSmartButton(LianaMailerEventCommon):
             set(self.env["liana.mailer.event"].search(action["domain"]).ids),
             set(self.partner.liana_mailer_event_ids.ids),
         )
-
-    def test_count_is_zero_without_events(self):
-        self.assertEqual(self.partner.liana_mailer_event_count, 0)
 
 
 @tagged("post_install", "-at_install")
@@ -593,20 +613,24 @@ class TestLianaMailerEventAccess(LianaMailerEventCommon):
         })
 
     def test_mailing_group_can_read_events(self):
+        """The mailing group reads events."""
         self.assertEqual(
             self.event.with_user(self.mailing_user).recipient_email,
             "alice@example.test",
         )
 
     def test_plain_user_cannot_read_events(self):
+        """A user outside the mailing group cannot read events."""
         with self.assertRaises(AccessError):
             self.event.with_user(self.plain_user).read(["recipient_email"])
 
     def test_plain_user_cannot_search_events(self):
+        """A user outside the mailing group cannot search events either."""
         with self.assertRaises(AccessError):
             self.env["liana.mailer.event"].with_user(self.plain_user).search([])
 
     def test_plain_user_does_not_see_the_event_fields_on_contacts(self):
+        """The event fields on contacts are hidden from users outside the group."""
         partner_fields = self.env["res.partner"].with_user(
             self.plain_user
         ).fields_get()
@@ -615,6 +639,7 @@ class TestLianaMailerEventAccess(LianaMailerEventCommon):
         self.assertNotIn("liana_mailer_event_count", partner_fields)
 
     def test_mailing_group_sees_the_event_fields_on_contacts(self):
+        """The mailing group sees the event fields on contacts."""
         partner_fields = self.env["res.partner"].with_user(
             self.mailing_user
         ).fields_get()
@@ -648,12 +673,14 @@ class TestLianaMailerEventChatter(LianaMailerEventCommon):
         }
 
     def test_nothing_is_logged_by_default(self):
+        """Chatter logging stays off until the backend asks for it."""
         with self._patch_events(pages_by_type=self._open_and_click_pages()):
             self.backend.fetch_mailer_events()
 
         self.assertFalse(self._notes())
 
     def test_one_note_per_matched_event(self):
+        """Each matched event logs its own note, carrying its link and list name."""
         self.backend.mailer_log_chatter = True
         with self._patch_events(pages_by_type=self._open_and_click_pages()):
             self.backend.fetch_mailer_events()
@@ -666,6 +693,7 @@ class TestLianaMailerEventChatter(LianaMailerEventCommon):
         self.assertIn("Newsletter", click_note.body)
 
     def test_deselected_event_type_is_not_logged(self):
+        """An event type the backend deselected is imported but not logged."""
         self.backend.write({
             "mailer_log_chatter": True,
             "mailer_log_open": False,
@@ -678,6 +706,7 @@ class TestLianaMailerEventChatter(LianaMailerEventCommon):
         self.assertIn("Click", notes.body)
 
     def test_unmatched_event_is_logged_once_relinked(self):
+        """The note waits for the contact and is logged when the link is made."""
         self.backend.mailer_log_chatter = True
         event = self._event(email="carol@example.test")
         pages = {MAILER_EVENT_TYPE_OPEN: [[event]]}
@@ -697,6 +726,7 @@ class TestLianaMailerEventChatter(LianaMailerEventCommon):
         self.assertEqual(len(self._notes(carol)), 1)
 
     def test_refetching_the_same_period_adds_no_notes(self):
+        """An event that is already known does not log its note a second time."""
         self.backend.mailer_log_chatter = True
         pages = {MAILER_EVENT_TYPE_OPEN: [[self._event()]]}
         with self._patch_events(pages_by_type=pages):
@@ -730,6 +760,7 @@ class TestLianaMailerExtra1Export(LianaMailerEventCommon):
         )
 
     def test_export_assigns_and_sends_liana_id(self):
+        """The export gives each contact a Liana id and ships it as a CSV column."""
         self._add_extra1_mapping()
         with self._patch_import() as mock_send:
             self.mailing_list.action_export_to_liana()
@@ -744,6 +775,7 @@ class TestLianaMailerExtra1Export(LianaMailerEventCommon):
         self.assertIn(self.partner.liana_extra1, csv_data)
 
     def test_export_keeps_existing_liana_id(self):
+        """A contact that already carries a Liana id keeps it."""
         self._add_extra1_mapping()
         self.partner.liana_extra1 = "L00000123"
         with self._patch_import():
@@ -752,6 +784,7 @@ class TestLianaMailerExtra1Export(LianaMailerEventCommon):
         self.assertEqual(self.partner.liana_extra1, "L00000123")
 
     def test_export_without_mapping_leaves_liana_id_empty(self):
+        """Without a mapping for it, no Liana id is handed out."""
         with self._patch_import():
             self.mailing_list.action_export_to_liana()
 

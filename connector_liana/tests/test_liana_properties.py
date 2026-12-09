@@ -31,16 +31,20 @@ class TestLianaPropertySync(TransactionCase):
         })
 
     def test_properties_are_created_from_the_api(self):
+        """Each item becomes a property; one without a name falls back to its handle."""
         synced = self._sync([
             {"handle": "1", "name": "firstname", "type": "text"},
             {"handle": "2", "name": "company", "type": "text"},
+            # A property the API returns without a name.
+            {"handle": "7"},
         ])
 
-        self.assertEqual(synced.mapped("name"), ["company", "firstname"])
-        self.assertEqual(synced.mapped("handle"), ["2", "1"])
-        self.assertEqual(set(synced.mapped("property_type")), {"text"})
+        self.assertEqual(synced.mapped("name"), ["7", "company", "firstname"])
+        self.assertEqual(synced.mapped("handle"), ["7", "2", "1"])
+        self.assertEqual(synced.mapped("property_type"), [False, "text", "text"])
 
     def test_a_renamed_property_is_updated_in_place(self):
+        """A renamed property keeps its record, matched on its handle."""
         self._sync([{"handle": "1", "name": "firstname", "type": "text"}])
         synced = self._sync([{"handle": "1", "name": "given_name", "type": "string"}])
 
@@ -48,12 +52,8 @@ class TestLianaPropertySync(TransactionCase):
         self.assertEqual(synced.name, "given_name")
         self.assertEqual(synced.property_type, "string")
 
-    def test_a_property_without_name_falls_back_to_its_handle(self):
-        synced = self._sync([{"handle": "7"}])
-
-        self.assertEqual(synced.name, "7")
-
     def test_a_removed_property_is_deleted(self):
+        """A property gone from the API is dropped locally too."""
         self._sync([
             {"handle": "1", "name": "firstname"},
             {"handle": "2", "name": "company"},
@@ -63,6 +63,7 @@ class TestLianaPropertySync(TransactionCase):
         self.assertEqual(synced.mapped("name"), ["firstname"])
 
     def test_a_removed_property_used_by_a_mapping_is_kept(self):
+        """A property a mapping exports to survives its removal from the API."""
         self._sync([
             {"handle": "1", "name": "firstname"},
             {"handle": "2", "name": "company"},
@@ -78,45 +79,37 @@ class TestLianaPropertySync(TransactionCase):
         self.assertTrue(mapping.exists())
         self.assertEqual(mapping.liana_property_id, company)
 
-    def test_an_empty_response_keeps_the_known_properties(self):
+    def test_an_unusable_response_keeps_the_known_properties(self):
+        """A response the sync cannot read never deletes what is already known."""
         self._sync([{"handle": "1", "name": "firstname"}])
 
-        synced = self._sync([])
+        for payload in ([], [{"name": "no handle here"}, "not a dict"]):
+            with self.subTest(payload=payload):
+                self.assertEqual(self._sync(payload).mapped("name"), ["firstname"])
 
-        self.assertEqual(synced.mapped("name"), ["firstname"])
-
-    def test_a_response_without_usable_property_keeps_the_known_ones(self):
-        self._sync([{"handle": "1", "name": "firstname"}])
-
-        synced = self._sync([{"name": "no handle here"}, "not a dict"])
-
-        self.assertEqual(synced.mapped("name"), ["firstname"])
-
-    def test_an_unexpected_payload_is_ignored(self):
-        self._sync([{"handle": "1", "name": "firstname"}])
-
+        # Not a list at all, so the sync gives up without returning anything.
         self.assertFalse(self._sync({"result": "not a list"}))
         self.assertEqual(
             self.properties.search([("backend_id", "=", self.backend.id)]).mapped("name"),
             ["firstname"],
         )
 
-    def test_a_mapped_property_cannot_be_deleted(self):
+    def test_only_an_unmapped_property_can_be_deleted(self):
+        """A property becomes deletable once no field mapping exports to it."""
         synced = self._sync([{"handle": "1", "name": "firstname"}])
-        self._map_to_partner_field(synced)
+        mapping = self._map_to_partner_field(synced)
 
         with self.assertRaises(UserError) as cm:
             synced.unlink()
         self.assertIn("firstname", str(cm.exception))
 
-    def test_an_unmapped_property_can_be_deleted(self):
-        synced = self._sync([{"handle": "1", "name": "firstname"}])
-
+        mapping.unlink()
         synced.unlink()
 
         self.assertFalse(synced.exists())
 
     def test_deleting_the_backend_removes_properties_and_mappings(self):
+        """Dropping a backend takes its properties and their mappings with it."""
         synced = self._sync([{"handle": "1", "name": "firstname"}])
         mapping = self._map_to_partner_field(synced)
 
