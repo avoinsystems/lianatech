@@ -92,6 +92,39 @@ DEFAULT_AUTOMATION_ACTION_XMLIDS = (
 
 INTEGRATION_TYPE_AUTOMATION = "automation"
 INTEGRATION_TYPE_MAILER = "mailer"
+INTEGRATION_TYPE_NAMES = {
+    INTEGRATION_TYPE_AUTOMATION: "Liana Automation",
+    INTEGRATION_TYPE_MAILER: "Liana Mailer",
+}
+
+# Authentication schemes a backend can use. The legacy HMAC signing stays the
+# default so backends configured before OAuth was available keep working.
+AUTH_METHOD_HMAC = "hmac"
+AUTH_METHOD_OAUTH = "oauth"
+# LianaCloud token service shared by all Liana products. LianaAccount shows the
+# token URL of each application, so the field is editable.
+DEFAULT_TOKEN_URL = "https://tokens.lianacloud.com/token"
+# Credentials are created per application and carry the product's scope plus
+# its ``:read``/``:write``/``:delete`` sub-scopes. Automation enforces the
+# sub-scopes, Mailer ignores them, so the bare product scope is requested.
+OAUTH_SCOPE_AUTOMATION = "automation-api"
+OAUTH_SCOPE_MAILER = "mailer-api"
+INTEGRATION_OAUTH_SCOPES = {
+    INTEGRATION_TYPE_AUTOMATION: OAUTH_SCOPE_AUTOMATION,
+    INTEGRATION_TYPE_MAILER: OAUTH_SCOPE_MAILER,
+}
+# Base path segment of each integration's REST API.
+INTEGRATION_BASE_PATHS = {
+    INTEGRATION_TYPE_AUTOMATION: BASE_PATH,
+    INTEGRATION_TYPE_MAILER: MAILER_BASE_PATH,
+}
+# Tokens live for 15 minutes. They are refreshed slightly early so a request
+# cannot be sent with a token that expires while it is in flight.
+TOKEN_EXPIRY_MARGIN = datetime.timedelta(seconds=60)
+# Lifetime assumed when the token service answers without a usable
+# ``expires_in``. It is shorter than the margin above, so such a token is used
+# for the request at hand and never reused.
+TOKEN_FALLBACK_LIFETIME = datetime.timedelta(seconds=30)
 
 # Records owned by each integration type, as ``(model, field)`` pairs. A backend
 # cannot be retyped while any of them still points at it.
@@ -132,41 +165,77 @@ class LianaBackend(models.Model):
              "integration; configure a second backend for the other one.",
     )
 
-    liana_automation_address = fields.Char(
-        string="Automation Address",
+    liana_address = fields.Char(
+        string="Address",
+        help="Base URL of the REST API of the Liana application this backend "
+             "connects to, e.g. https://rest.lianamailer.com",
     )
-    
-    liana_automation_secret = fields.Char(
-        string="Automation Secret",
+
+    liana_auth_method = fields.Selection(
+        selection=[
+            (AUTH_METHOD_HMAC, "Signed request (legacy)"),
+            (AUTH_METHOD_OAUTH, "OAuth 2.0 client credentials"),
+        ],
+        string="Authentication",
+        required=True,
+        default=AUTH_METHOD_HMAC,
+        help="How requests to Liana are authenticated. OAuth 2.0 needs client "
+             "credentials created for this backend's application in "
+             "LianaAccount; credentials of one product are rejected by the "
+             "other.",
+    )
+
+    liana_secret = fields.Char(
+        string="Secret",
         copy=False,
     )
 
-    liana_automation_user = fields.Char(
-        string="Automation User",
+    liana_user = fields.Char(
+        string="User",
         copy=False,
     )
 
-    liana_automation_realm = fields.Char(
-        string="Automation Realm",
+    liana_realm = fields.Char(
+        string="Realm",
     )
 
-    liana_mailer_address = fields.Char(
-        string="Mailer Address",
-        help="Base URL of the LianaMailer REST API, e.g. https://rest.lianamailer.com",
-    )
-
-    liana_mailer_secret = fields.Char(
-        string="Mailer Secret",
+    liana_client_id = fields.Char(
+        string="Client ID",
         copy=False,
     )
 
-    liana_mailer_user = fields.Char(
-        string="Mailer User",
+    liana_client_secret = fields.Char(
+        string="Client Secret",
         copy=False,
     )
 
-    liana_mailer_realm = fields.Char(
-        string="Mailer Realm",
+    liana_token_url = fields.Char(
+        string="Token URL",
+        default=DEFAULT_TOKEN_URL,
+        help="OAuth 2.0 token endpoint of the Liana application this backend "
+             "connects to, shown in LianaAccount below the credentials.",
+    )
+
+    liana_oauth_scope = fields.Char(
+        string="Scope",
+        compute="_compute_liana_oauth_scope",
+        store=True,
+        readonly=False,
+        help="Scope requested from the token service. Leave empty to get "
+             "every scope the credentials have.",
+    )
+
+    liana_access_token = fields.Char(
+        string="Access Token",
+        readonly=True,
+        copy=False,
+        help="Cached OAuth access token, renewed automatically.",
+    )
+
+    liana_token_expiry = fields.Datetime(
+        string="Token Expiry",
+        readonly=True,
+        copy=False,
     )
 
     mailing_list_folder = fields.Char(
@@ -233,14 +302,211 @@ class LianaBackend(models.Model):
         domain="[('backend_id', '=', id), ('system_name', 'not in', ('system', 'esp'))]",
     )
 
-    def _send_signed_request(
-        self, base_path, path, data, address, secret, user, realm, method=METHOD,
-    ):
-        """Send an HMAC-signed request to a Liana REST API and return the JSON body.
+    @api.depends("integration_type")
+    def _compute_liana_oauth_scope(self):
+        """Follow the integration's default scope, keeping a typed-in one."""
+        for backend in self:
+            scope = backend.liana_oauth_scope
+            default_scope = INTEGRATION_OAUTH_SCOPES.get(backend.integration_type)
+            if default_scope and (
+                not scope or scope in INTEGRATION_OAUTH_SCOPES.values()
+            ):
+                backend.liana_oauth_scope = default_scope
 
-        The signing scheme (SHA256 HMAC over method/md5/content-type/date/body/
-        path) is shared by both the Automation and Mailer APIs; only the base
-        path segment, credentials and body encoding differ.
+    def _get_access_token(self, force_refresh=False):
+        """Return a valid OAuth access token.
+
+        The cached token is reused until it is about to expire: the token
+        service allows ten requests a minute per client id, so a token per API
+        call would fail under load.
+        """
+        self.ensure_one()
+        if not force_refresh:
+            token = self.liana_access_token
+            expiry = self.liana_token_expiry
+            if token and expiry and expiry - fields.Datetime.now() > TOKEN_EXPIRY_MARGIN:
+                return token
+        return self._request_access_token()
+
+    def _request_access_token(self):
+        """Run the OAuth 2.0 client credentials grant and cache the token.
+
+        The parameters go in a form body; the token service answers a JSON
+        body with ``400 invalid_request``.
+        """
+        self.ensure_one()
+        payload = {
+            "grant_type": "client_credentials",
+            "client_id": self.liana_client_id,
+            "client_secret": self.liana_client_secret,
+        }
+        if self.liana_oauth_scope:
+            # Without a scope the token gets every scope of the credentials.
+            payload["scope"] = self.liana_oauth_scope
+
+        token_url = self.liana_token_url or DEFAULT_TOKEN_URL
+        try:
+            response = requests.post(
+                token_url, data=payload, timeout=REQUEST_TIMEOUT,
+            )
+        except requests.exceptions.RequestException as err:
+            raise LianaError(f"Token request failed: {err}") from err
+
+        if response.status_code != 200:
+            raise LianaError(self._token_error_message(response))
+
+        try:
+            result = response.json()
+        except ValueError as err:
+            raise LianaError(
+                f"Unexpected response from the Liana token service: "
+                f"{response.text!r}"
+            ) from err
+        token = result.get("access_token") if isinstance(result, dict) else None
+        if not token:
+            raise LianaError(
+                f"Unexpected response from the Liana token service: {result!r}"
+            )
+
+        self._store_access_token(token, result.get("expires_in"))
+        return token
+
+    @staticmethod
+    def _token_error_message(response):
+        """Describe a refused token request in terms of what to do about it."""
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        error = body.get("error") if isinstance(body, dict) else None
+        if error == "invalid_client":
+            return (
+                "Liana refused the client credentials (invalid_client). Check "
+                "the client ID and secret; if the credentials have expired, "
+                "create new ones in LianaAccount, and if the secret is lost, "
+                "rotate it."
+            )
+        if error == "invalid_scope":
+            return (
+                "Liana refused the requested scope (invalid_scope). Request "
+                "only scopes the credentials have, or leave the scope empty."
+            )
+        if error == "invalid_request":
+            return (
+                "Liana refused the token request (invalid_request). The "
+                "parameters must be sent as a form."
+            )
+        if response.status_code == 429:
+            retry_after = response.headers.get("Retry-After")
+            return (
+                "Too many token requests (rate_limit_exceeded). Retry after "
+                f"{retry_after or 'a while'}s."
+            )
+        return (
+            f"Token request failed with HTTP {response.status_code}: "
+            f"{response.text!r}"
+        )
+
+    def _store_access_token(self, token, expires_in):
+        """Cache an access token and the moment it expires on the backend.
+
+        The token is written through a cursor of its own first, so that it
+        survives a rollback later in the caller's transaction: a cron that
+        fails after fetching a token would otherwise request a new one on
+        every run and run into the rate limit of the token service. The lock
+        timeout keeps that write from waiting on the caller's own lock in the
+        rare case this transaction already updated the backend; losing the
+        cached copy is harmless, blocking a worker is not.
+        """
+        self.ensure_one()
+        try:
+            lifetime = datetime.timedelta(seconds=int(expires_in))
+        except (TypeError, ValueError):
+            lifetime = TOKEN_FALLBACK_LIFETIME
+        values = {
+            "liana_access_token": token,
+            "liana_token_expiry": fields.Datetime.now() + lifetime,
+        }
+        try:
+            with self.pool.cursor() as cr:
+                cr.execute("SET LOCAL lock_timeout = '5s'")
+                self.with_env(self.env(cr=cr)).sudo().write(values)
+        except Exception:
+            _logger.warning(
+                "Could not store the Liana access token of backend %s "
+                "(id=%s); it is kept for this transaction only.",
+                self.name, self.id, exc_info=True,
+            )
+        self.sudo().write(values)
+
+    def _auth_headers(
+        self, method, body, date_str, content_md5, full_api_path,
+        force_refresh=False,
+    ):
+        """Build the authentication headers of one request.
+
+        A backend is authenticated either with the legacy HMAC signature or
+        with an OAuth 2.0 bearer token from the LianaCloud token service.
+        """
+        self.ensure_one()
+        if self.liana_auth_method == AUTH_METHOD_OAUTH:
+            token = self._get_access_token(force_refresh=force_refresh)
+            # Mailer v3 accepts the scheme only as ``Bearer``, capital B.
+            return {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": CONTENT_TYPE,
+            }
+
+        # Signature content order: Method, MD5, Content-Type, Date, Body, Path.
+        # The path must include the query string exactly as requested.
+        signature_payload = "\n".join([
+            method,
+            content_md5,
+            CONTENT_TYPE,
+            date_str,
+            body,
+            full_api_path,
+        ])
+        signature = hmac.new(
+            (self.liana_secret or "").encode('utf-8'),
+            signature_payload.encode('utf-8'),
+            hashlib.sha256,
+        ).hexdigest()
+
+        return {
+            "Authorization": f"{self.liana_realm} {self.liana_user}:{signature}",
+            "Date": date_str,
+            "Content-MD5": content_md5,
+            "Content-Type": CONTENT_TYPE,
+        }
+
+    @staticmethod
+    def _is_auth_failure(response):
+        """Tell whether a response means the token was rejected or expired.
+
+        Each API reports it differently: Automation and Mailer v3 answer 401,
+        while Mailer v1 and v2 answer 404 to a missing or malformed header and
+        HTTP 200 with ``succeed: false`` and a message starting with
+        ``Unauthorized`` to an expired token.
+        """
+        if response.status_code in (401, 404):
+            return True
+        if response.status_code != 200:
+            return False
+        try:
+            body = response.json()
+        except ValueError:
+            return False
+        if not isinstance(body, dict) or body.get("succeed"):
+            return False
+        message = body.get("message")
+        return isinstance(message, str) and message.startswith("Unauthorized")
+
+    def _send_api_request(self, path, data, method=METHOD):
+        """Send an authenticated request to a Liana REST API and return the JSON body.
+
+        Only the base path segment and the body encoding differ between the
+        Automation and Mailer APIs.
 
         V3 Mailer endpoints are GET-only and take their parameters in the URL,
         so ``path`` carries the query string and the signed body is empty.
@@ -254,56 +520,48 @@ class LianaBackend(models.Model):
 
         content_md5 = hashlib.md5(body.encode('utf-8')).hexdigest()
 
-        # Signature content order: Method, MD5, Content-Type, Date, Body, Path.
-        # The path must include the query string exactly as requested.
+        base_path = INTEGRATION_BASE_PATHS[self.integration_type]
         full_api_path = f"/{base_path}/{path}"
-        signature_payload = "\n".join([
-            method,
-            content_md5,
-            CONTENT_TYPE,
-            date_str,
-            body,
-            full_api_path,
-        ])
+        full_url = f"{self.liana_address}{full_api_path}"
 
-        signature = hmac.new(
-            (secret or "").encode('utf-8'),
-            signature_payload.encode('utf-8'),
-            hashlib.sha256,
-        ).hexdigest()
-
-        auth_header = f"{realm} {user}:{signature}"
-
-        headers = {
-            "Authorization": auth_header,
-            "Date": date_str,
-            "Content-MD5": content_md5,
-            "Content-Type": CONTENT_TYPE,
-        }
-
-        full_url = f"{address}/{base_path}/{path}"
+        response = self._perform_request(
+            method, full_url, body, date_str, content_md5, full_api_path,
+        )
+        is_oauth = self.liana_auth_method == AUTH_METHOD_OAUTH
+        if is_oauth and self._is_auth_failure(response):
+            # Tokens are short-lived, and the cached one can also have been
+            # revoked. Fetch a new one and replay the request once.
+            response = self._perform_request(
+                method, full_url, body, date_str, content_md5,
+                full_api_path, force_refresh=True,
+            )
 
         try:
-            send = requests.get if method == "GET" else requests.post
-            response = send(
-                full_url, data=body, headers=headers, timeout=REQUEST_TIMEOUT,
-            )
             response.raise_for_status()  # Raises an error for 4xx or 5xx responses
             return response.json()
         except requests.exceptions.RequestException as e:
             raise LianaError(f"API request failed: {str(e)}")
 
+    def _perform_request(
+        self, method, full_url, body, date_str, content_md5,
+        full_api_path, force_refresh=False,
+    ):
+        """Send one attempt of a request and return the raw response."""
+        headers = self._auth_headers(
+            method, body, date_str, content_md5, full_api_path,
+            force_refresh=force_refresh,
+        )
+        try:
+            send = requests.get if method == "GET" else requests.post
+            return send(
+                full_url, data=body, headers=headers, timeout=REQUEST_TIMEOUT,
+            )
+        except requests.exceptions.RequestException as e:
+            raise LianaError(f"API request failed: {str(e)}")
+
     def automation_send_api_request(self, path, data):
         """Sends an authenticated API request to Liana Automation."""
-        return self._send_signed_request(
-            BASE_PATH,
-            path,
-            data,
-            self.liana_automation_address,
-            self.liana_automation_secret,
-            self.liana_automation_user,
-            self.liana_automation_realm,
-        )
+        return self._send_api_request(path, data)
 
     def mailer_send_api_request(self, path, params):
         """Send an authenticated request to the LianaMailer REST API.
@@ -312,15 +570,7 @@ class LianaBackend(models.Model):
         there (empty for endpoints taking no parameters). V2 endpoints identify
         them by key, so ``params`` is a dict.
         """
-        return self._send_signed_request(
-            MAILER_BASE_PATH,
-            path,
-            params,
-            self.liana_mailer_address,
-            self.liana_mailer_secret,
-            self.liana_mailer_user,
-            self.liana_mailer_realm,
-        )
+        return self._send_api_request(path, params)
 
     def mailer_get_api_request(self, path, params):
         """Send an authenticated GET request to the LianaMailer REST API.
@@ -330,46 +580,55 @@ class LianaBackend(models.Model):
         request unchanged.
         """
         query = urlencode(params or {})
-        return self._send_signed_request(
-            MAILER_BASE_PATH,
+        return self._send_api_request(
             f"{path}?{query}" if query else path,
             None,
-            self.liana_mailer_address,
-            self.liana_mailer_secret,
-            self.liana_mailer_user,
-            self.liana_mailer_realm,
             method="GET",
         )
 
-    def _check_automation_settings(self):
-        if self.integration_type != INTEGRATION_TYPE_AUTOMATION:
-            raise UserError(_(
-                "Backend %s is a Liana Mailer backend and cannot be used for "
-                "Liana Automation.", self.display_name,
+    def _has_credentials(self):
+        """Tell whether the backend is configured for its auth method.
+
+        OAuth needs the client credentials and the token endpoint, the legacy
+        scheme the signing secret, user and realm.
+        """
+        self.ensure_one()
+        if not self.liana_address:
+            return False
+        if self.liana_auth_method == AUTH_METHOD_OAUTH:
+            return all((
+                self.liana_client_id,
+                self.liana_client_secret,
+                self.liana_token_url,
             ))
-        if any((
-            not self.liana_automation_address,
-            not self.liana_automation_secret,
-            not self.liana_automation_user,
-            not self.liana_automation_realm,
-        )):
+        return all((self.liana_secret, self.liana_user, self.liana_realm))
+
+    def _check_integration_type(self, expected):
+        """Refuse to run one integration against the other's backend."""
+        self.ensure_one()
+        if self.integration_type != expected:
+            raise UserError(_(
+                "Backend %(backend)s is a %(actual)s backend and cannot be "
+                "used for %(expected)s.",
+                backend=self.display_name,
+                actual=INTEGRATION_TYPE_NAMES[self.integration_type],
+                expected=INTEGRATION_TYPE_NAMES[expected],
+            ))
+
+    def _check_automation_settings(self):
+        self._check_integration_type(INTEGRATION_TYPE_AUTOMATION)
+        if not self._has_credentials():
             raise UserError("Please fill in all Liana Automation settings to test the connection.")
 
     def _has_mailer_settings(self):
         self.ensure_one()
-        return self.integration_type == INTEGRATION_TYPE_MAILER and all((
-            self.liana_mailer_address,
-            self.liana_mailer_secret,
-            self.liana_mailer_user,
-            self.liana_mailer_realm,
-        ))
+        return (
+            self.integration_type == INTEGRATION_TYPE_MAILER
+            and self._has_credentials()
+        )
 
     def _check_mailer_settings(self):
-        if self.integration_type != INTEGRATION_TYPE_MAILER:
-            raise UserError(_(
-                "Backend %s is a Liana Automation backend and cannot be used "
-                "for Liana Mailer.", self.display_name,
-            ))
+        self._check_integration_type(INTEGRATION_TYPE_MAILER)
         if not self._has_mailer_settings():
             raise UserError(_("Please fill in all Liana Mailer settings first."))
 

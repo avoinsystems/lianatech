@@ -1,12 +1,44 @@
+from datetime import timedelta
 from unittest.mock import patch
 
 import requests
 
+from odoo import fields
 from odoo.exceptions import UserError, ValidationError
 from odoo.tests import tagged
 from odoo.tests.common import TransactionCase
 
 from odoo.addons.connector_liana.models import liana_backend as liana_backend_module
+
+
+class FakeResponse:
+    """Minimal stand-in for a ``requests`` response object."""
+
+    def __init__(self, status_code=200, json_data=None, headers=None, text=""):
+        self.status_code = status_code
+        self._json_data = json_data
+        self.headers = headers or {}
+        self.text = text
+
+    def json(self):
+        if self._json_data is None:
+            raise ValueError("no JSON body")
+        return self._json_data
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.exceptions.HTTPError(
+                f"{self.status_code} Error", response=self,
+            )
+
+
+def token_response(access_token="token-1", expires_in=900, scope="automation-api"):
+    return FakeResponse(json_data={
+        "access_token": access_token,
+        "token_type": "Bearer",
+        "expires_in": expires_in,
+        "scope": scope,
+    })
 
 
 class TestLianaBackendAutomationConnection(TransactionCase):
@@ -15,15 +47,16 @@ class TestLianaBackendAutomationConnection(TransactionCase):
         return self.env["liana.backend"].create(
             {
                 "name": "Test backend",
-                "liana_automation_address": "https://automation.example.test",
-                "liana_automation_secret": "test-secret-key",
-                "liana_automation_user": "api-user",
-                "liana_automation_realm": "TestRealm",
+                "liana_address": "https://automation.example.test",
+                "liana_secret": "test-secret-key",
+                "liana_user": "api-user",
+                "liana_realm": "TestRealm",
             }
         )
 
     @patch.object(liana_backend_module.requests, "post")
     def test_test_automation_connection_success(self, mock_post):
+        """A ping answered with a pong reports success to the user."""
         mock_response = mock_post.return_value
         mock_response.json.return_value = {"pong": "pong"}
         mock_response.raise_for_status.return_value = None
@@ -44,10 +77,11 @@ class TestLianaBackendAutomationConnection(TransactionCase):
         self.assertEqual(result["params"]["type"], "success")
 
     def test_test_automation_connection_missing_settings(self):
+        """Incomplete credentials are caught before any request is sent."""
         backend = self.env["liana.backend"].create(
             {
                 "name": "Incomplete",
-                "liana_automation_address": "https://example.test",
+                "liana_address": "https://example.test",
             }
         )
         with self.assertRaises(UserError) as cm:
@@ -56,6 +90,7 @@ class TestLianaBackendAutomationConnection(TransactionCase):
 
     @patch.object(liana_backend_module.requests, "post")
     def test_test_automation_connection_unexpected_response(self, mock_post):
+        """A 200 that is not a pong is reported as an unexpected response."""
         mock_response = mock_post.return_value
         mock_response.json.return_value = {"unexpected": True}
         mock_response.raise_for_status.return_value = None
@@ -67,6 +102,7 @@ class TestLianaBackendAutomationConnection(TransactionCase):
 
     @patch.object(liana_backend_module.requests, "post")
     def test_test_automation_connection_request_failure(self, mock_post):
+        """A transport error is reported as a failed API request."""
         mock_post.side_effect = requests.exceptions.Timeout("too slow")
 
         backend = self._create_full_backend()
@@ -82,15 +118,16 @@ class TestLianaBackendMailerConnection(TransactionCase):
             {
                 "name": "Test mailer backend",
                 "integration_type": "mailer",
-                "liana_mailer_address": "https://rest.example.test",
-                "liana_mailer_secret": "mailer-secret",
-                "liana_mailer_user": "mailer-user",
-                "liana_mailer_realm": "MailerRealm",
+                "liana_address": "https://rest.example.test",
+                "liana_secret": "mailer-secret",
+                "liana_user": "mailer-user",
+                "liana_realm": "MailerRealm",
             }
         )
 
     @patch.object(liana_backend_module.requests, "post")
     def test_test_mailer_connection_success(self, mock_post):
+        """An echoed message reports success to the user."""
         mock_response = mock_post.return_value
         mock_response.json.return_value = {"result": "hello"}
         mock_response.raise_for_status.return_value = None
@@ -107,11 +144,12 @@ class TestLianaBackendMailerConnection(TransactionCase):
         self.assertEqual(result["params"]["type"], "success")
 
     def test_test_mailer_connection_missing_settings(self):
+        """Incomplete credentials are caught before any request is sent."""
         backend = self.env["liana.backend"].create(
             {
                 "name": "Incomplete",
                 "integration_type": "mailer",
-                "liana_mailer_address": "https://rest.example.test",
+                "liana_address": "https://rest.example.test",
             }
         )
         with self.assertRaises(UserError) as cm:
@@ -120,6 +158,7 @@ class TestLianaBackendMailerConnection(TransactionCase):
 
     @patch.object(liana_backend_module.requests, "post")
     def test_test_mailer_connection_unexpected_response(self, mock_post):
+        """A 200 echoing something else is reported as an unexpected response."""
         mock_response = mock_post.return_value
         mock_response.json.return_value = {"result": "goodbye"}
         mock_response.raise_for_status.return_value = None
@@ -131,12 +170,263 @@ class TestLianaBackendMailerConnection(TransactionCase):
 
     @patch.object(liana_backend_module.requests, "post")
     def test_test_mailer_connection_request_failure(self, mock_post):
+        """A transport error is reported as a failed API request."""
         mock_post.side_effect = requests.exceptions.Timeout("too slow")
 
         backend = self._create_full_backend()
         with self.assertRaises(UserError) as cm:
             backend.test_mailer_connection()
         self.assertIn("API request failed", str(cm.exception))
+
+
+class TestLianaBackendOAuth(TransactionCase):
+    """OAuth 2.0 client credentials authentication against both APIs."""
+
+    def _create_automation_backend(self, **values):
+        return self.env["liana.backend"].create({
+            "name": "OAuth automation backend",
+            "liana_address": "https://automation.example.test",
+            "liana_auth_method": "oauth",
+            "liana_client_id": "client-id",
+            "liana_client_secret": "client-secret",
+            **values,
+        })
+
+    def _create_mailer_backend(self, **values):
+        return self.env["liana.backend"].create({
+            "name": "OAuth mailer backend",
+            "integration_type": "mailer",
+            "liana_address": "https://rest.example.test",
+            "liana_auth_method": "oauth",
+            "liana_client_id": "mailer-client-id",
+            "liana_client_secret": "mailer-client-secret",
+            **values,
+        })
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_token_is_requested_as_a_form_and_sent_as_bearer(self, mock_post):
+        """The token is asked for as form data and sent back as a bearer header."""
+        mock_post.side_effect = [
+            token_response(),
+            FakeResponse(json_data={"pong": "pong"}),
+        ]
+
+        backend = self._create_automation_backend()
+        backend.test_automation_connection()
+
+        self.assertEqual(mock_post.call_count, 2)
+        token_call, api_call = mock_post.call_args_list
+        self.assertEqual(
+            token_call.args[0], liana_backend_module.DEFAULT_TOKEN_URL,
+        )
+        self.assertEqual(token_call.kwargs["data"], {
+            "grant_type": "client_credentials",
+            "client_id": "client-id",
+            "client_secret": "client-secret",
+            "scope": liana_backend_module.OAUTH_SCOPE_AUTOMATION,
+        })
+        self.assertEqual(
+            api_call.kwargs["headers"]["Authorization"], "Bearer token-1",
+        )
+        # The signed-request headers have no place in an OAuth request.
+        self.assertNotIn("Content-MD5", api_call.kwargs["headers"])
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_token_is_cached_between_calls(self, mock_post):
+        """A second API call reuses the stored token instead of asking for a new one."""
+        mock_post.side_effect = [
+            token_response(),
+            FakeResponse(json_data={"pong": "pong"}),
+            FakeResponse(json_data={"pong": "pong"}),
+        ]
+
+        backend = self._create_automation_backend()
+        backend.test_automation_connection()
+        backend.test_automation_connection()
+
+        # One token request for two API calls.
+        self.assertEqual(mock_post.call_count, 3)
+        self.assertEqual(backend.liana_access_token, "token-1")
+        self.assertTrue(backend.liana_token_expiry)
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_expired_token_is_renewed(self, mock_post):
+        """A token past its expiry is replaced before the API call goes out."""
+        mock_post.side_effect = [
+            token_response(access_token="token-2"),
+            FakeResponse(json_data={"pong": "pong"}),
+        ]
+
+        backend = self._create_automation_backend(
+            liana_access_token="stale",
+            liana_token_expiry=fields.Datetime.now() - timedelta(minutes=5),
+        )
+        backend.test_automation_connection()
+
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(backend.liana_access_token, "token-2")
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_automation_401_triggers_one_refresh_and_retry(self, mock_post):
+        """Automation rejects a stale token with 401, so it is refreshed and retried."""
+        mock_post.side_effect = [
+            token_response(),
+            FakeResponse(status_code=401),
+            token_response(access_token="token-2"),
+            FakeResponse(json_data={"pong": "pong"}),
+        ]
+
+        backend = self._create_automation_backend()
+        backend.test_automation_connection()
+
+        self.assertEqual(mock_post.call_count, 4)
+        self.assertEqual(
+            mock_post.call_args_list[-1].kwargs["headers"]["Authorization"],
+            "Bearer token-2",
+        )
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_mailer_404_triggers_refresh_and_retry(self, mock_post):
+        """Mailer v1 and v2 answer a missing or stale token with 404."""
+        mock_post.side_effect = [
+            token_response(scope="mailer-api"),
+            FakeResponse(status_code=404),
+            token_response(access_token="token-2", scope="mailer-api"),
+            FakeResponse(json_data={"result": "hello"}),
+        ]
+
+        backend = self._create_mailer_backend()
+        backend.test_mailer_connection()
+
+        self.assertEqual(mock_post.call_count, 4)
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_mailer_unauthorized_envelope_triggers_refresh_and_retry(self, mock_post):
+        """An expired token can also arrive as HTTP 200 with succeed: false."""
+        mock_post.side_effect = [
+            token_response(scope="mailer-api"),
+            FakeResponse(json_data={
+                "succeed": False,
+                "message": "Unauthorized: token has expired",
+            }),
+            token_response(access_token="token-2", scope="mailer-api"),
+            FakeResponse(json_data={"result": "hello"}),
+        ]
+
+        backend = self._create_mailer_backend()
+        backend.test_mailer_connection()
+
+        self.assertEqual(mock_post.call_count, 4)
+
+    @patch.object(liana_backend_module.requests, "get")
+    @patch.object(liana_backend_module.requests, "post")
+    def test_mailer_v3_401_triggers_refresh_and_retry(self, mock_post, mock_get):
+        """Mailer v3 rejects a stale token with a plain 401 on its GET endpoints."""
+        mock_post.side_effect = [
+            token_response(scope="mailer-api"),
+            token_response(access_token="token-2", scope="mailer-api"),
+        ]
+        mock_get.side_effect = [
+            FakeResponse(status_code=401),
+            FakeResponse(json_data={"items": []}),
+        ]
+
+        backend = self._create_mailer_backend()
+        result = backend.mailer_get_api_request("v3/events", {"type": "mailopen"})
+
+        self.assertEqual(result, {"items": []})
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertEqual(
+            mock_get.call_args_list[-1].kwargs["headers"]["Authorization"],
+            "Bearer token-2",
+        )
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_second_rejection_is_not_retried(self, mock_post):
+        """A refreshed token that is rejected again raises instead of looping."""
+        mock_post.side_effect = [
+            token_response(),
+            FakeResponse(status_code=401),
+            token_response(access_token="token-2"),
+            FakeResponse(status_code=401),
+        ]
+
+        backend = self._create_automation_backend()
+        with self.assertRaises(UserError) as cm:
+            backend.test_automation_connection()
+        self.assertIn("API request failed", str(cm.exception))
+        self.assertEqual(mock_post.call_count, 4)
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_invalid_client_is_reported(self, mock_post):
+        """The token endpoint's own error code reaches the user."""
+        mock_post.return_value = FakeResponse(
+            status_code=401, json_data={"error": "invalid_client"},
+        )
+
+        backend = self._create_automation_backend()
+        with self.assertRaises(UserError) as cm:
+            backend.test_automation_connection()
+        self.assertIn("invalid_client", str(cm.exception))
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_rate_limited_token_request_is_reported(self, mock_post):
+        """A throttled token request reports the delay the server asked for."""
+        mock_post.return_value = FakeResponse(
+            status_code=429,
+            json_data={"error": "rate_limit_exceeded"},
+            headers={"Retry-After": "30"},
+        )
+
+        backend = self._create_automation_backend()
+        with self.assertRaises(UserError) as cm:
+            backend.test_automation_connection()
+        self.assertIn("30", str(cm.exception))
+
+    def test_missing_oauth_settings_are_refused(self):
+        """OAuth without a client id or secret is caught before any request."""
+        backend = self.env["liana.backend"].create({
+            "name": "Incomplete OAuth",
+            "liana_address": "https://automation.example.test",
+            "liana_auth_method": "oauth",
+        })
+        with self.assertRaises(UserError) as cm:
+            backend.test_automation_connection()
+        self.assertIn("Please fill in all Liana Automation settings", str(cm.exception))
+
+    def test_signed_settings_do_not_satisfy_oauth(self):
+        """Signed-request credentials do not make an OAuth backend usable."""
+        backend = self.env["liana.backend"].create({
+            "name": "Mixed up",
+            "integration_type": "mailer",
+            "liana_address": "https://rest.example.test",
+            "liana_auth_method": "oauth",
+            "liana_secret": "secret",
+            "liana_user": "user",
+            "liana_realm": "Realm",
+        })
+        self.assertFalse(backend._has_mailer_settings())
+
+    def test_oauth_scope_follows_the_integration(self):
+        """The default scope changes with the integration the backend serves."""
+        backend = self.env["liana.backend"].create({"name": "Scoped"})
+        self.assertEqual(
+            backend.liana_oauth_scope, liana_backend_module.OAUTH_SCOPE_AUTOMATION,
+        )
+
+        backend.integration_type = "mailer"
+        self.assertEqual(
+            backend.liana_oauth_scope, liana_backend_module.OAUTH_SCOPE_MAILER,
+        )
+
+    def test_custom_oauth_scope_survives_a_type_change(self):
+        """A hand-written scope is not overwritten when the integration changes."""
+        backend = self.env["liana.backend"].create({
+            "name": "Narrow scope",
+            "liana_oauth_scope": "automation-api:read",
+        })
+        backend.integration_type = "mailer"
+        self.assertEqual(backend.liana_oauth_scope, "automation-api:read")
 
 
 @tagged("post_install", "-at_install")
@@ -155,10 +445,12 @@ class TestLianaBackendIntegrationType(TransactionCase):
         })
 
     def test_default_integration_type_is_automation(self):
+        """A backend created without a type serves Liana Automation."""
         backend = self.env["liana.backend"].create({"name": "Untyped"})
         self.assertEqual(backend.integration_type, "automation")
 
     def test_default_backend_is_scoped_by_integration_type(self):
+        """The implicit backend is the unique one of its integration, if any."""
         backends = self.env["liana.backend"]
         self.assertEqual(
             backends._get_default_backend("automation"), self.automation_backend
@@ -170,6 +462,7 @@ class TestLianaBackendIntegrationType(TransactionCase):
         self.assertFalse(backends._get_default_backend())
 
     def test_mailer_backend_rejected_on_liana_action(self):
+        """A Liana action cannot point at a Mailer backend."""
         partner_model = self.env.ref("base.model_res_partner")
         automation = self.env["base.automation"].create({
             "name": "Liana export on partner write",
@@ -192,6 +485,7 @@ class TestLianaBackendIntegrationType(TransactionCase):
         self.assertIn("not a Liana Automation backend", str(cm.exception))
 
     def test_automation_backend_rejected_on_mailing_list(self):
+        """A mailing list cannot point at an Automation backend."""
         with self.assertRaises(ValidationError) as cm:
             self.env["liana.mailing.list"].create({
                 "name": "Newsletter",
@@ -200,6 +494,7 @@ class TestLianaBackendIntegrationType(TransactionCase):
         self.assertIn("not a Liana Mailer backend", str(cm.exception))
 
     def test_mailer_backend_rejected_on_liana_event(self):
+        """A Liana event cannot point at a Mailer backend."""
         with self.assertRaises(ValidationError) as cm:
             self.env["liana.event"].create({
                 "name": "Manual event",
@@ -207,47 +502,51 @@ class TestLianaBackendIntegrationType(TransactionCase):
             })
         self.assertIn("not a Liana Automation backend", str(cm.exception))
 
-    def test_unused_backend_can_be_retyped(self):
+    def test_retyping_is_refused_once_the_backend_is_referenced(self):
+        """An unused backend can change integration; a referenced one cannot."""
         self.automation_backend.integration_type = "mailer"
         self.assertEqual(self.automation_backend.integration_type, "mailer")
+        self.automation_backend.integration_type = "automation"
 
-    def test_retyping_referenced_backend_raises(self):
         self.env["liana.channel"].create({
             "name": "Test channel",
             "channel_id": 1,
             "backend_id": self.automation_backend.id,
         })
-        with self.assertRaises(UserError) as cm:
-            self.automation_backend.integration_type = "mailer"
-        self.assertIn("cannot change integration", str(cm.exception))
-
-    def test_retyping_backend_referenced_by_mailing_list_raises(self):
         self.env["liana.mailing.list"].create({
             "name": "Newsletter",
             "liana_backend_id": self.mailer_backend.id,
         })
-        with self.assertRaises(UserError) as cm:
-            self.mailer_backend.integration_type = "automation"
-        self.assertIn("cannot change integration", str(cm.exception))
 
-    def test_mailer_calls_refused_on_automation_backend(self):
-        self.automation_backend.write({
-            "liana_mailer_address": "https://rest.example.test",
-            "liana_mailer_secret": "secret",
-            "liana_mailer_user": "user",
-            "liana_mailer_realm": "Realm",
-        })
-        with self.assertRaises(UserError) as cm:
-            self.automation_backend.test_mailer_connection()
-        self.assertIn("cannot be used for Liana Mailer", str(cm.exception))
+        references = (
+            (self.automation_backend, "mailer"),
+            (self.mailer_backend, "automation"),
+        )
+        for backend, new_type in references:
+            with self.subTest(backend.name):
+                with self.assertRaises(UserError) as cm:
+                    backend.integration_type = new_type
+                self.assertIn("cannot change integration", str(cm.exception))
 
-    def test_automation_calls_refused_on_mailer_backend(self):
-        self.mailer_backend.write({
-            "liana_automation_address": "https://automation.example.test",
-            "liana_automation_secret": "secret",
-            "liana_automation_user": "user",
-            "liana_automation_realm": "Realm",
-        })
-        with self.assertRaises(UserError) as cm:
-            self.mailer_backend.test_automation_connection()
-        self.assertIn("cannot be used for Liana Automation", str(cm.exception))
+    def test_connection_tests_are_refused_on_the_other_integration(self):
+        """Each connection test refuses the other integration's backend."""
+        credentials = {
+            "liana_address": "https://rest.example.test",
+            "liana_secret": "secret",
+            "liana_user": "user",
+            "liana_realm": "Realm",
+        }
+        self.automation_backend.write(credentials)
+        self.mailer_backend.write(credentials)
+
+        cases = (
+            (self.automation_backend, "test_mailer_connection", "Liana Mailer"),
+            (self.mailer_backend, "test_automation_connection", "Liana Automation"),
+        )
+        for backend, method, integration in cases:
+            with self.subTest(method):
+                with self.assertRaises(UserError) as cm:
+                    getattr(backend, method)()
+                self.assertIn(
+                    "cannot be used for %s" % integration, str(cm.exception),
+                )
