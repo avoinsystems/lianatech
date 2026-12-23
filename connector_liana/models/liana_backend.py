@@ -10,6 +10,7 @@ import logging
 import time
 from urllib.parse import urlencode
 
+import psycopg2
 import pytz
 
 _logger = logging.getLogger(__name__)
@@ -125,6 +126,9 @@ TOKEN_EXPIRY_MARGIN = datetime.timedelta(seconds=60)
 # ``expires_in``. It is shorter than the margin above, so such a token is used
 # for the request at hand and never reused.
 TOKEN_FALLBACK_LIFETIME = datetime.timedelta(seconds=30)
+# How long storing a token may wait for another worker storing one for the same
+# backend. The token is usable without being stored, so the wait is kept short.
+TOKEN_LOCK_TIMEOUT = "5s"
 
 # Records owned by each integration type, as ``(model, field)`` pairs. A backend
 # cannot be retyped while any of them still points at it.
@@ -225,17 +229,12 @@ class LianaBackend(models.Model):
              "every scope the credentials have.",
     )
 
-    liana_access_token = fields.Char(
-        string="Access Token",
-        readonly=True,
-        copy=False,
-        help="Cached OAuth access token, renewed automatically.",
-    )
-
     liana_token_expiry = fields.Datetime(
         string="Token Expiry",
-        readonly=True,
-        copy=False,
+        compute="_compute_liana_token_expiry",
+        compute_sudo=True,
+        help="Expiry of the cached OAuth access token, which is renewed "
+             "automatically.",
     )
 
     mailing_list_folder = fields.Char(
@@ -313,6 +312,37 @@ class LianaBackend(models.Model):
             ):
                 backend.liana_oauth_scope = default_scope
 
+    @api.depends(
+        "liana_client_id", "liana_client_secret", "liana_token_url",
+        "liana_oauth_scope",
+    )
+    def _compute_liana_token_expiry(self):
+        """Show the expiry of the cached token the backend can still use."""
+        tokens = self.env["liana.access.token"].search([
+            ("backend_id", "in", self._origin.ids),
+        ])
+        token_by_backend = {token.backend_id.id: token for token in tokens}
+        for backend in self:
+            token = token_by_backend.get(backend._origin.id)
+            is_current = token and token.fingerprint == backend._token_fingerprint()
+            backend.liana_token_expiry = token.expiry if is_current else False
+
+    def _token_fingerprint(self):
+        """Return a hash of the credentials a token is requested with.
+
+        A cached token is only used while its fingerprint matches the backend.
+        Changing the credentials therefore needs no cleanup, and a token stored
+        late by a request still using the old credentials is ignored.
+        """
+        self.ensure_one()
+        credentials = json.dumps([
+            self.liana_client_id or "",
+            self.liana_client_secret or "",
+            self.liana_token_url or DEFAULT_TOKEN_URL,
+            self.liana_oauth_scope or "",
+        ])
+        return hashlib.sha256(credentials.encode("utf-8")).hexdigest()
+
     def _get_access_token(self, force_refresh=False):
         """Return a valid OAuth access token.
 
@@ -322,11 +352,36 @@ class LianaBackend(models.Model):
         """
         self.ensure_one()
         if not force_refresh:
-            token = self.liana_access_token
-            expiry = self.liana_token_expiry
-            if token and expiry and expiry - fields.Datetime.now() > TOKEN_EXPIRY_MARGIN:
+            token = self._read_access_token()
+            if token:
                 return token
         return self._request_access_token()
+
+    def _read_access_token(self):
+        """Return the cached access token, or None when it cannot be used.
+
+        The token is read through a cursor of its own: the caller's transaction
+        only sees tokens committed before its snapshot, and would request a new
+        one although another worker, or this one, already stored it. Only the
+        token of a backend that is not committed yet is found in the caller's
+        transaction instead.
+        """
+        self.ensure_one()
+        domain = [("backend_id", "=", self.id)]
+        field_names = ["token", "expiry", "fingerprint"]
+        with self.env.registry.cursor() as cr:
+            stored = self.env(cr=cr)["liana.access.token"].sudo().search_read(
+                domain, field_names,
+            )
+        if not stored:
+            stored = self.env["liana.access.token"].sudo().search_read(
+                domain, field_names,
+            )
+        if not stored or stored[0]["fingerprint"] != self._token_fingerprint():
+            return None
+        if stored[0]["expiry"] - fields.Datetime.now() <= TOKEN_EXPIRY_MARGIN:
+            return None
+        return stored[0]["token"]
 
     def _request_access_token(self):
         """Run the OAuth 2.0 client credentials grant and cache the token.
@@ -408,36 +463,67 @@ class LianaBackend(models.Model):
         )
 
     def _store_access_token(self, token, expires_in):
-        """Cache an access token and the moment it expires on the backend.
+        """Cache an access token and the moment it expires.
 
-        The token is written through a cursor of its own first, so that it
-        survives a rollback later in the caller's transaction: a cron that
-        fails after fetching a token would otherwise request a new one on
-        every run and run into the rate limit of the token service. The lock
-        timeout keeps that write from waiting on the caller's own lock in the
-        rare case this transaction already updated the backend; losing the
-        cached copy is harmless, blocking a worker is not.
+        The token is committed through a cursor of its own, so that every
+        worker shares it and it survives a rollback of the caller's
+        transaction: the token service allows ten requests a minute per
+        client id. A token that cannot be stored is still good for the request
+        at hand, so a database error is logged rather than raised.
         """
         self.ensure_one()
         try:
             lifetime = datetime.timedelta(seconds=int(expires_in))
         except (TypeError, ValueError):
             lifetime = TOKEN_FALLBACK_LIFETIME
-        values = {
-            "liana_access_token": token,
-            "liana_token_expiry": fields.Datetime.now() + lifetime,
-        }
+        expiry = fields.Datetime.now() + lifetime
+        fingerprint = self._token_fingerprint()
+
         try:
-            with self.pool.cursor() as cr:
-                cr.execute("SET LOCAL lock_timeout = '5s'")
-                self.with_env(self.env(cr=cr)).sudo().write(values)
-        except Exception:
+            with self.env.registry.cursor() as cr:
+                cr.execute("SET LOCAL lock_timeout = %s", (TOKEN_LOCK_TIMEOUT,))
+                # The ORM has no upsert, and two workers can store the first
+                # token of a backend at the same time. Selecting the backend
+                # inserts nothing when it is not committed yet.
+                cr.execute(
+                    """
+                    INSERT INTO liana_access_token
+                        (backend_id, token, expiry, fingerprint)
+                    SELECT id, %s, %s, %s FROM liana_backend WHERE id = %s
+                    ON CONFLICT (backend_id) DO UPDATE
+                    SET token = EXCLUDED.token,
+                        expiry = EXCLUDED.expiry,
+                        fingerprint = EXCLUDED.fingerprint
+                    """,
+                    (token, expiry, fingerprint, self.id),
+                    log_exceptions=False,
+                )
+                is_committed = bool(cr.rowcount)
+        except psycopg2.Error:
             _logger.warning(
-                "Could not store the Liana access token of backend %s "
-                "(id=%s); it is kept for this transaction only.",
+                "Could not store the Liana access token of backend %s (id=%s); "
+                "it is used for the current request only.",
                 self.name, self.id, exc_info=True,
             )
-        self.sudo().write(values)
+            return
+
+        if not is_committed:
+            self._store_uncommitted_access_token({
+                "token": token,
+                "expiry": expiry,
+                "fingerprint": fingerprint,
+            })
+        self.invalidate_recordset(["liana_token_expiry"], flush=False)
+
+    def _store_uncommitted_access_token(self, values):
+        """Cache the token of a backend only the current transaction can see."""
+        self.ensure_one()
+        access_tokens = self.env["liana.access.token"].sudo()
+        stored = access_tokens.search([("backend_id", "=", self.id)])
+        if stored:
+            stored.write(values)
+        else:
+            access_tokens.create({"backend_id": self.id, **values})
 
     def _auth_headers(
         self, method, body, date_str, content_md5, full_api_path,
@@ -451,7 +537,6 @@ class LianaBackend(models.Model):
         self.ensure_one()
         if self.liana_auth_method == AUTH_METHOD_OAUTH:
             token = self._get_access_token(force_refresh=force_refresh)
-            # Mailer v3 accepts the scheme only as ``Bearer``, capital B.
             return {
                 "Authorization": f"Bearer {token}",
                 "Content-Type": CONTENT_TYPE,
@@ -484,12 +569,13 @@ class LianaBackend(models.Model):
     def _is_auth_failure(response):
         """Tell whether a response means the token was rejected or expired.
 
-        Each API reports it differently: Automation and Mailer v3 answer 401,
-        while Mailer v1 and v2 answer 404 to a missing or malformed header and
+        Automation and Mailer v3 answer 401, while Mailer v1 and v2 answer
         HTTP 200 with ``succeed: false`` and a message starting with
-        ``Unauthorized`` to an expired token.
+        ``Unauthorized``. A 404 is never a token problem: Mailer v1 and v2
+        return it for a missing or malformed header and for unknown URLs, and
+        a new token fixes neither.
         """
-        if response.status_code in (401, 404):
+        if response.status_code == 401:
             return True
         if response.status_code != 200:
             return False
@@ -522,7 +608,7 @@ class LianaBackend(models.Model):
 
         base_path = INTEGRATION_BASE_PATHS[self.integration_type]
         full_api_path = f"/{base_path}/{path}"
-        full_url = f"{self.liana_address}{full_api_path}"
+        full_url = f"{self.liana_address.rstrip('/')}{full_api_path}"
 
         response = self._perform_request(
             method, full_url, body, date_str, content_md5, full_api_path,
@@ -899,7 +985,8 @@ class LianaBackend(models.Model):
         response = self.automation_send_api_request(
             AUTOMATION_API_CHANNEL_LIST_PATH, {}
         )
-        # Automation may return HTTP 200 with an auth-failure envelope.
+        # Automation reports some errors, such as an unknown method, as
+        # HTTP 200 with a ``message`` envelope.
         if isinstance(response, dict) and "message" in response:
             raise LianaError(
                 f"Liana Automation channel/list failed: {response.get('message')}"

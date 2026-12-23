@@ -2,7 +2,8 @@ from odoo.tools import SQL
 from odoo.tools.sql import column_exists
 
 TABLE = "liana_backend"
-# Credential columns of the pre-merge field pairs, emptied by pre-migration.py.
+# Credential columns of the pre-merge field pairs, merged by pre-migration.py
+# except for the cached tokens, which are discarded.
 SUFFIXES = (
     "address", "secret", "user", "realm",
     "auth_method", "client_id", "client_secret", "token_url",

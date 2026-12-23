@@ -1,14 +1,16 @@
-from datetime import timedelta
 from unittest.mock import patch
 
 import requests
 
-from odoo import fields
+from odoo import SUPERUSER_ID, api
 from odoo.exceptions import UserError, ValidationError
 from odoo.tests import tagged
 from odoo.tests.common import TransactionCase
 
 from odoo.addons.connector_liana.models import liana_backend as liana_backend_module
+
+# ``expires_in`` of a token that has already expired when it is stored.
+EXPIRED = -300
 
 
 class FakeResponse:
@@ -246,8 +248,12 @@ class TestLianaBackendOAuth(TransactionCase):
 
         # One token request for two API calls.
         self.assertEqual(mock_post.call_count, 3)
-        self.assertEqual(backend.liana_access_token, "token-1")
+        self.assertEqual(backend._read_access_token(), "token-1")
         self.assertTrue(backend.liana_token_expiry)
+
+        # The token of other credentials is not shown as the current one.
+        backend.liana_client_secret = "rotated-secret"
+        self.assertFalse(backend.liana_token_expiry)
 
     @patch.object(liana_backend_module.requests, "post")
     def test_expired_token_is_renewed(self, mock_post):
@@ -257,14 +263,146 @@ class TestLianaBackendOAuth(TransactionCase):
             FakeResponse(json_data={"pong": "pong"}),
         ]
 
-        backend = self._create_automation_backend(
-            liana_access_token="stale",
-            liana_token_expiry=fields.Datetime.now() - timedelta(minutes=5),
-        )
+        backend = self._create_automation_backend()
+        backend._store_access_token("stale", EXPIRED)
         backend.test_automation_connection()
 
         self.assertEqual(mock_post.call_count, 2)
-        self.assertEqual(backend.liana_access_token, "token-2")
+        self.assertEqual(
+            mock_post.call_args_list[-1].kwargs["headers"]["Authorization"],
+            "Bearer token-2",
+        )
+        self.assertEqual(backend._read_access_token(), "token-2")
+
+    def _committed_backend(self, **values):
+        """Return a committed backend in a transaction of its own.
+
+        The test transaction cannot see a backend committed after its
+        snapshot, so a caller's transaction is opened after the commit, as in
+        production. It is rolled back at the end of the test.
+        """
+        with self.registry.cursor() as cr:
+            env = api.Environment(cr, SUPERUSER_ID, {})
+            backend_id = env["liana.backend"].create({
+                "name": "Committed OAuth backend",
+                "liana_auth_method": "oauth",
+                "liana_client_id": "client-id",
+                "liana_client_secret": "client-secret",
+                **values,
+            }).id
+
+        def delete_backend():
+            with self.registry.cursor() as cr:
+                cr.execute("DELETE FROM liana_backend WHERE id = %s", (backend_id,))
+
+        self.addCleanup(delete_backend)
+        return self._in_new_transaction(self.env["liana.backend"].browse(backend_id))
+
+    def _in_new_transaction(self, backend):
+        """Return the backend in another transaction, as another worker sees it."""
+        cr = self.registry.cursor()
+        self.addCleanup(cr.close)
+        return backend.with_env(api.Environment(cr, SUPERUSER_ID, {}))
+
+    def _committed_token(self, backend):
+        with self.registry.cursor() as cr:
+            cr.execute(
+                "SELECT token FROM liana_access_token WHERE backend_id = %s",
+                (backend.id,),
+            )
+            return cr.fetchone()[0]
+
+    @patch.object(liana_backend_module.requests, "get")
+    @patch.object(liana_backend_module.requests, "post")
+    def test_event_fetch_with_new_token_can_be_flushed(self, mock_post, mock_get):
+        """Storing a token does not conflict with the fetch's own backend write."""
+        mock_post.return_value = token_response(scope="mailer-api")
+        mock_get.return_value = FakeResponse(json_data={"items": []})
+        backend = self._committed_backend(
+            integration_type="mailer",
+            liana_address="https://rest.example.test",
+        )
+        self._in_new_transaction(backend)._store_access_token("stale", EXPIRED)
+
+        backend.fetch_mailer_events()
+        backend.env.flush_all()
+
+        mock_post.assert_called_once()
+        self.assertTrue(backend.mailer_event_fetch_date)
+        self.assertEqual(self._committed_token(backend), "token-1")
+
+    def test_token_is_committed_despite_writes_on_the_backend(self):
+        """Neither pending nor flushed backend writes hold the token back."""
+        backend = self._committed_backend()
+
+        backend.name = "Pending write"
+        backend._store_access_token("token-1", 900)
+        self.assertEqual(self._committed_token(backend), "token-1")
+
+        # Once flushed, this transaction holds the lock of the backend row.
+        backend.env.flush_all()
+        backend._store_access_token("token-2", 900)
+        self.assertEqual(self._committed_token(backend), "token-2")
+
+        backend.name = "Written after the token"
+        backend.env.flush_all()
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_open_transaction_reuses_token_of_another_worker(self, mock_post):
+        """A token committed after this transaction's snapshot is still found."""
+        backend = self._committed_backend()
+        # Reading the backend takes the snapshot of its transaction.
+        self.assertEqual(backend.name, "Committed OAuth backend")
+        self.assertFalse(backend.liana_token_expiry)
+
+        self._in_new_transaction(backend)._store_access_token("shared", 900)
+
+        self.assertEqual(backend._get_access_token(), "shared")
+        mock_post.assert_not_called()
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_token_of_old_credentials_is_ignored(self, mock_post):
+        """Changed credentials get their own token, whenever the old one came."""
+        mock_post.side_effect = [
+            token_response(access_token="new-1"),
+            token_response(access_token="new-2"),
+        ]
+        backend = self._committed_backend()
+        in_flight = self._in_new_transaction(backend)
+        in_flight._store_access_token("old", 900)
+        self.assertEqual(backend._get_access_token(), "old")
+
+        backend.liana_client_secret = "rotated-secret"
+        self.assertEqual(backend._get_access_token(), "new-1")
+
+        # A request that started before the change stores its token afterwards.
+        in_flight._store_access_token("old-late", 900)
+        self.assertEqual(self._committed_token(backend), "old-late")
+        self.assertEqual(backend._get_access_token(), "new-2")
+        self.assertEqual(mock_post.call_count, 2)
+
+    @patch.object(liana_backend_module, "TOKEN_LOCK_TIMEOUT", "100ms")
+    @patch.object(liana_backend_module.requests, "post")
+    def test_locked_token_does_not_fail_the_request(self, mock_post):
+        """A token that cannot be stored is used anyway, and logged."""
+        mock_post.return_value = token_response(access_token="token-2")
+        backend = self._committed_backend()
+        self._in_new_transaction(backend)._store_access_token("stale", EXPIRED)
+
+        with self.registry.cursor() as cr:
+            cr.execute(
+                "SELECT id FROM liana_access_token WHERE backend_id = %s FOR UPDATE",
+                (backend.id,),
+            )
+            with self.assertLogs(liana_backend_module._logger, "WARNING") as logs:
+                token = backend._get_access_token()
+
+        self.assertEqual(token, "token-2")
+        self.assertIn("Could not store the Liana access token", logs.output[0])
+        self.assertEqual(self._committed_token(backend), "stale")
+        # The caller's transaction is still usable.
+        backend.name = "Written after the timeout"
+        backend.env.flush_all()
 
     @patch.object(liana_backend_module.requests, "post")
     def test_automation_401_triggers_one_refresh_and_retry(self, mock_post):
@@ -286,28 +424,27 @@ class TestLianaBackendOAuth(TransactionCase):
         )
 
     @patch.object(liana_backend_module.requests, "post")
-    def test_mailer_404_triggers_refresh_and_retry(self, mock_post):
-        """Mailer v1 and v2 answer a missing or stale token with 404."""
+    def test_mailer_404_is_not_retried(self, mock_post):
+        """A 404 is not a token problem, so it costs no token request."""
         mock_post.side_effect = [
             token_response(scope="mailer-api"),
             FakeResponse(status_code=404),
-            token_response(access_token="token-2", scope="mailer-api"),
-            FakeResponse(json_data={"result": "hello"}),
         ]
 
         backend = self._create_mailer_backend()
-        backend.test_mailer_connection()
-
-        self.assertEqual(mock_post.call_count, 4)
+        with self.assertRaises(UserError) as cm:
+            backend.test_mailer_connection()
+        self.assertIn("API request failed", str(cm.exception))
+        self.assertEqual(mock_post.call_count, 2)
 
     @patch.object(liana_backend_module.requests, "post")
     def test_mailer_unauthorized_envelope_triggers_refresh_and_retry(self, mock_post):
-        """An expired token can also arrive as HTTP 200 with succeed: false."""
+        """Mailer v1 and v2 reject an expired token as HTTP 200 with succeed: false."""
         mock_post.side_effect = [
             token_response(scope="mailer-api"),
             FakeResponse(json_data={
                 "succeed": False,
-                "message": "Unauthorized: token has expired",
+                "message": "Unauthorized (token expired) ",
             }),
             token_response(access_token="token-2", scope="mailer-api"),
             FakeResponse(json_data={"result": "hello"}),
@@ -356,6 +493,24 @@ class TestLianaBackendOAuth(TransactionCase):
             backend.test_automation_connection()
         self.assertIn("API request failed", str(cm.exception))
         self.assertEqual(mock_post.call_count, 4)
+
+    @patch.object(liana_backend_module.requests, "post")
+    def test_trailing_slash_in_address_is_ignored(self, mock_post):
+        """A trailing slash must not produce a ``//api`` URL, which Liana 404s."""
+        mock_post.side_effect = [
+            token_response(scope="mailer-api"),
+            FakeResponse(json_data={"result": "hello"}),
+        ]
+
+        backend = self._create_mailer_backend(
+            liana_address="https://rest.example.test/",
+        )
+        backend.test_mailer_connection()
+
+        self.assertEqual(
+            mock_post.call_args_list[-1].args[0],
+            "https://rest.example.test/api/v1/echoMessage",
+        )
 
     @patch.object(liana_backend_module.requests, "post")
     def test_invalid_client_is_reported(self, mock_post):

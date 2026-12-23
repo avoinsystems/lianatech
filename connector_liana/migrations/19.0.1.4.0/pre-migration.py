@@ -8,11 +8,12 @@ _logger = logging.getLogger(__name__)
 TABLE = "liana_backend"
 # The credentials of both integrations are merged into one set of
 # ``liana_<suffix>`` fields. 19.0.1.3.0 only has the first four suffixes; the
-# rest exist in databases that already ran the OAuth work.
+# rest exist in databases that already ran the OAuth work. Cached tokens are not
+# merged: they are short-lived and requested again when needed.
 SUFFIXES = (
     "address", "secret", "user", "realm",
     "auth_method", "client_id", "client_secret", "token_url",
-    "oauth_scope", "access_token", "token_expiry",
+    "oauth_scope",
 )
 
 
